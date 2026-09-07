@@ -1,0 +1,169 @@
+"""Microphone transport backed by Sarvam's realtime recognition socket.
+
+Local Silero VAD stays off here: Sarvam performs endpointing server-side, and two
+detectors on one stream double-trigger speech onset. The REST demo path in
+`transport.py` keeps the local segmenter.
+
+On an open speaker the microphone also hears the agent, so the echo guard sends
+silence while playback is audible. Set it to zero only on a headset or an
+echo-cancelling input, where barge-in during agent speech is safe.
+"""
+
+import asyncio
+from typing import List, Optional, Union
+
+from tools.demo.audio_device import PyAudioDevice
+from voice_agent.shared.models import Audio, CallerInput, PartialTranscript, SpeechStarted
+from voice_agent.shared.ports import StreamingSpeechRecognizer, TranscriptionStream
+
+
+class RealtimeMicrophoneTransport:
+    """Stream capture to the recognizer continuously, muted while the echo guard holds."""
+
+    def __init__(
+        self,
+        device: PyAudioDevice,
+        recognizer: StreamingSpeechRecognizer,
+        show_transcripts: bool = False,
+        echo_guard_seconds: float = 0.0,
+    ) -> None:
+        """Accept one owned device, the per-call channel factory, and display choice."""
+        self._device = device
+        self._recognizer = recognizer
+        self._show_transcripts = show_transcripts
+        self._echo_guard_seconds = echo_guard_seconds
+        self._events: asyncio.Queue[Optional[Union[CallerInput, SpeechStarted, Exception]]] = (
+            asyncio.Queue(maxsize=8)
+        )
+        self._stream: Optional[TranscriptionStream] = None
+        self._closer: Optional[asyncio.Task[None]] = None
+        self._ready = asyncio.Event()
+
+    @classmethod
+    async def open(
+        cls,
+        recognizer: StreamingSpeechRecognizer,
+        input_device: Optional[int] = None,
+        output_device: Optional[int] = None,
+        show_transcripts: bool = False,
+        echo_guard_seconds: float = 0.0,
+    ) -> "RealtimeMicrophoneTransport":
+        """Connect the recognition socket, then start hardware after the CLI's consent."""
+        device = PyAudioDevice(input_device, output_device)
+        device.start()
+        transport = cls(device, recognizer, show_transcripts, echo_guard_seconds)
+        transport._closer = asyncio.create_task(transport._session())
+        waiter = asyncio.ensure_future(transport._ready.wait())
+        try:
+            await asyncio.wait({waiter, transport._closer}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiter.cancel()
+        if not transport._ready.is_set():
+            await transport.close()
+            raise RuntimeError("Realtime recognition channel failed to open")
+        return transport
+
+    async def _session(self) -> None:
+        """Own the socket, the capture pump, and the event pump for one call."""
+        pumps: List[asyncio.Task[None]] = []
+        try:
+            async with self._recognizer.open() as stream:
+                self._stream = stream
+                self._ready.set()
+                pumps = [
+                    asyncio.create_task(self._capture(stream)),
+                    asyncio.create_task(self._receive(stream)),
+                ]
+                await asyncio.gather(*pumps)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Fail visibly: dropping audio or transcripts silently corrupts evidence.
+            while not self._events.empty():
+                self._events.get_nowait()
+            self._events.put_nowait(exc)
+        else:
+            # The recognizer ended the session normally; drain and stop input.
+            self._events.put_nowait(None)
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+
+    async def _capture(self, stream: TranscriptionStream) -> None:
+        """Feed captured PCM, replacing it with silence while the speaker is audible.
+
+        Sarvam's endpointing cannot tell the caller from our own playback leaking
+        back in, so an open speaker would otherwise make every reply barge in on
+        itself. The socket still receives a continuous stream at the same cadence.
+        """
+        while True:
+            packet = await self._device.read()
+            if self._echo_guard_seconds and self._device.output_active(self._echo_guard_seconds):
+                packet = Audio(bytes(len(packet.pcm)), packet.sample_rate)
+            await stream.feed(packet)
+
+    async def _receive(self, stream: TranscriptionStream) -> None:
+        """Display recognition as it arrives; only completed turns reach the queue."""
+        async for event in stream.events():
+            if isinstance(event, PartialTranscript):
+                if self._show_transcripts:
+                    # Overwrite in place: partials are revisions of the same utterance.
+                    print("\r  … " + event.text[:100].ljust(100), end="", flush=True)
+                continue
+            if self._show_transcripts:
+                if isinstance(event, SpeechStarted):
+                    print("\r  [speech started]".ljust(104), flush=True)
+                elif isinstance(event, CallerInput):
+                    detected = event.transcript.language if event.transcript else None
+                    print(
+                        "\rCaller"
+                        + (" (" + detected + ")" if detected else "")
+                        + ": "
+                        + (event.text or ""),
+                        flush=True,
+                    )
+            await self._events.put(event)
+
+    @property
+    def wants_audio(self) -> bool:
+        """The live demo always plays generated speech."""
+        return True
+
+    async def receive(self) -> Optional[Union[CallerInput, SpeechStarted]]:
+        """Return caller onset or a final transcript; surface stream errors to the manager."""
+        event = await self._events.get()
+        if isinstance(event, Exception):
+            raise event
+        return event
+
+    async def set_language(self, language: str) -> None:
+        """Re-arm recognition after the caller explicitly asks for another language."""
+        if self._stream is not None:
+            await self._stream.set_language(language)
+
+    async def send_text(self, text: str) -> None:
+        """Show a fully delivered spoken segment on the local console."""
+        print("Agent:", text, flush=True)
+
+    async def send_audio(self, audio: Audio) -> None:
+        """Play PCM with backpressure while capture continues independently."""
+        await self._device.play(audio)
+
+    async def drain(self) -> None:
+        """Wait until queued speech has actually been played on this call's device."""
+        await self._device.drain()
+
+    async def interrupt(self) -> None:
+        """Stop queued speech immediately, affecting only this call's local device."""
+        self._device.interrupt()
+
+    async def close(self) -> None:
+        """Cancel the session, close the socket, then release hardware; safe to repeat."""
+        if self._closer is not None:
+            self._closer.cancel()
+            await asyncio.gather(self._closer, return_exceptions=True)
+            self._closer = None
+            self._stream = None
+        self._device.close()
