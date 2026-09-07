@@ -10,6 +10,7 @@ import binascii
 import logging
 import wave
 from contextlib import aclosing, asynccontextmanager
+from time import monotonic
 from typing import (
     Any,
     AsyncGenerator,
@@ -62,6 +63,7 @@ from voice_agent.shared.models import (
     Transcript,
 )
 from voice_agent.shared.ports import ToolGate
+from voice_agent.shared.usage import SILENCE_PEAK, current_usage, peak_amplitude
 
 _SOCKET_FAILURES = (ApiError, WebSocketException, httpx.HTTPError, ValidationError, OSError)
 _LOG = logging.getLogger(__name__)
@@ -82,6 +84,8 @@ class SarvamSpeechRecognizer:
         """Accept nonempty PCM under 30 seconds; return Sarvam's final transcript."""
         if not audio.pcm or audio.duration_seconds >= 30:
             raise ValueError("ASR requires a nonempty utterance shorter than 30 seconds")
+        usage = current_usage()
+        started = monotonic()
         try:
             async with self._capacity:
                 result = await self._client.speech_to_text.transcribe(
@@ -94,6 +98,10 @@ class SarvamSpeechRecognizer:
                 confidence = result.language_probability
                 if confidence is not None and not 0 <= confidence <= 1:
                     raise ProviderError("Sarvam ASR returned invalid language confidence")
+                if usage is not None:
+                    usage.asr_rest(
+                        self._settings.asr_model, audio.duration_seconds, monotonic() - started
+                    )
                 return Transcript(result.transcript.strip(), result.language_code, confidence)
         except (ApiError, httpx.HTTPError, ValidationError) as exc:
             raise ProviderError("Sarvam ASR failed: " + type(exc).__name__) from None
@@ -184,6 +192,15 @@ class SarvamLanguageModel:
         # `tools` is omitted entirely rather than passed as None: the SDK treats an
         # explicit None as a value and sends it.
         optional: Dict[str, Any] = {} if gate is None else {"tools": list(gate.schemas)}
+        usage = current_usage()
+        # Charged units are the whole payload, so the prompt is measured as sent:
+        # the system prompt, the history, and any tool plumbing added this turn.
+        prompt_chars = sum(len(str(item.get("content") or "")) for item in payload)
+        tool_round = any(item.get("role") == "tool" for item in payload)
+        started = monotonic()
+        first_delta = 0.0
+        completion_chars = 0
+        reported: Optional[Any] = None
         try:
             async with self._capacity:
                 # The pinned SDK returns an async generator, annotated as an iterator.
@@ -205,6 +222,11 @@ class SarvamLanguageModel:
                     async for chunk in stream:
                         if getattr(chunk, "error", None) is not None:
                             raise ProviderError("Sarvam returned a streaming error")
+                        # Sent on the final chunk when the account reports it; the SDK
+                        # pinned here cannot request it, so absence is normal and the
+                        # character counts stand in for it rather than a guess.
+                        if getattr(chunk, "usage", None) is not None:
+                            reported = chunk.usage
                         for choice in chunk.choices:
                             if choice.delta.tool_calls:
                                 if gate is None:
@@ -214,6 +236,9 @@ class SarvamLanguageModel:
                                 for delta in choice.delta.tool_calls:
                                     yield delta
                             if choice.delta.content:
+                                if not first_delta:
+                                    first_delta = monotonic() - started
+                                completion_chars += len(choice.delta.content)
                                 yield choice.delta.content
                             if choice.finish_reason:
                                 if choice.finish_reason not in ("stop", "tool_calls"):
@@ -221,6 +246,21 @@ class SarvamLanguageModel:
                                 yield ("finish", choice.finish_reason)
         except (ApiError, httpx.HTTPError, ValueError) as exc:
             raise ProviderError("Sarvam LLM failed: " + type(exc).__name__) from None
+        finally:
+            # Recorded in `finally` so a cancelled reply still reports what the
+            # provider generated before the caller interrupted it.
+            if usage is not None:
+                usage.llm_request(
+                    self._settings.llm_model,
+                    prompt_chars,
+                    completion_chars,
+                    monotonic() - started,
+                    first_delta,
+                    getattr(reported, "prompt_tokens", None),
+                    getattr(reported, "completion_tokens", None),
+                    getattr(reported, "total_tokens", None),
+                    tool_round=tool_round,
+                )
 
     @staticmethod
     def _merge_tool_deltas(calls: Dict[int, Dict[str, str]], delta: Any) -> None:
@@ -251,6 +291,9 @@ class SarvamSpeechSynthesizer:
         """Accept one segment up to 1500 characters; yield validated PCM audio."""
         if not text.strip() or len(text) > 1500:
             raise ValueError("TTS requires between 1 and 1500 text characters")
+        usage = current_usage()
+        started = monotonic()
+        produced = 0.0
         try:
             async with self._capacity:
                 result = await self._client.text_to_speech.convert(
@@ -268,9 +311,21 @@ class SarvamSpeechSynthesizer:
                 audio = from_wav(base64.b64decode(encoded, validate=True))
                 if not audio.pcm or audio.sample_rate != self._settings.output_sample_rate:
                     raise ProviderError("Sarvam TTS returned unexpected audio format")
+                produced += audio.duration_seconds
                 yield audio
         except (ApiError, httpx.HTTPError, ValueError, binascii.Error, wave.Error, EOFError) as exc:
             raise ProviderError("Sarvam TTS failed: " + type(exc).__name__) from None
+        finally:
+            # Characters are the billed unit, so they are recorded even when the
+            # caller barges in before the audio finishes arriving.
+            if usage is not None:
+                usage.tts_segment(
+                    self._settings.tts_model,
+                    len(text),
+                    produced,
+                    monotonic() - started,
+                    streaming=False,
+                )
 
 
 class SarvamTranscriptionStream:
@@ -285,7 +340,14 @@ class SarvamTranscriptionStream:
         self._socket = socket
 
     async def feed(self, audio: Audio) -> None:
-        """Send one captured PCM packet as base64, applying socket backpressure."""
+        """Send one captured PCM packet as base64, applying socket backpressure.
+
+        Every packet sent is billed whether or not it carries speech, so the split
+        is measured here: it is the only place that sees exactly what went out.
+        """
+        usage = current_usage()
+        if usage is not None:
+            usage.asr_packet(audio.duration_seconds, peak_amplitude(audio.pcm) < SILENCE_PEAK)
         try:
             await self._socket.send_realtime_audio_input(
                 RealtimeAudioInput(audio=base64.b64encode(audio.pcm).decode("ascii"))
@@ -347,6 +409,8 @@ class SarvamStreamingRecognizer:
     async def open(self) -> AsyncIterator[SarvamTranscriptionStream]:
         """Connect with server-side VAD; close the socket on exit or cancellation."""
         settings = self._settings
+        usage = current_usage()
+        started = monotonic()
         try:
             # Every numeric query parameter on this endpoint is sent as a string.
             async with self._client.speech_to_text_realtime_streaming.connect(
@@ -362,15 +426,21 @@ class SarvamStreamingRecognizer:
                 yield SarvamTranscriptionStream(socket)
         except _SOCKET_FAILURES as exc:
             raise ProviderError("Sarvam ASR stream failed: " + type(exc).__name__) from None
+        finally:
+            if usage is not None:
+                usage.asr_socket(settings.asr_realtime_model, monotonic() - started)
 
 
 class SarvamSynthesisStream:
     """One reply's TTS socket; segments are synthesized in order on one connection."""
 
-    def __init__(self, socket: AsyncTextToSpeechStreamingSocketClient, sample_rate: int) -> None:
-        """Accept a configured socket and the sample rate it was configured with."""
+    def __init__(
+        self, socket: AsyncTextToSpeechStreamingSocketClient, sample_rate: int, model: str = ""
+    ) -> None:
+        """Accept a configured socket, its sample rate, and the model it was opened on."""
         self._socket = socket
         self._sample_rate = sample_rate
+        self._model = model
 
     def _decode(self, message: AudioOutput) -> Audio:
         payload = base64.b64decode(message.data.audio, validate=True)
@@ -393,6 +463,9 @@ class SarvamSynthesisStream:
         """Accept one segment up to 2500 characters; yield its PCM as it is generated."""
         if not text.strip() or len(text) > 2500:
             raise ValueError("TTS requires between 1 and 2500 text characters")
+        usage = current_usage()
+        started = monotonic()
+        produced = 0.0
         try:
             await self._socket.convert(text)
             await self._socket.flush()
@@ -400,11 +473,18 @@ class SarvamSynthesisStream:
                 if isinstance(message, ErrorResponse):
                     raise ProviderError("Sarvam TTS stream returned an error")
                 if isinstance(message, AudioOutput):
-                    yield self._decode(message)
+                    audio = self._decode(message)
+                    produced += audio.duration_seconds
+                    yield audio
                 elif isinstance(message, EventResponse):
                     return
         except (*_SOCKET_FAILURES, binascii.Error, wave.Error, EOFError, ValueError) as exc:
             raise ProviderError("Sarvam TTS stream failed: " + type(exc).__name__) from None
+        finally:
+            if usage is not None:
+                usage.tts_segment(
+                    self._model, len(text), produced, monotonic() - started, streaming=True
+                )
 
 
 class SarvamStreamingSynthesizer:
@@ -419,6 +499,8 @@ class SarvamStreamingSynthesizer:
     async def open(self, language: str) -> AsyncIterator[SarvamSynthesisStream]:
         """Connect and configure once; close the socket on exit or barge-in."""
         settings = self._settings
+        usage = current_usage()
+        started = monotonic()
         try:
             async with self._client.text_to_speech_streaming.connect(
                 model=settings.tts_model, send_completion_event=True
@@ -442,6 +524,9 @@ class SarvamStreamingSynthesizer:
                         )
                     )
                 )
-                yield SarvamSynthesisStream(socket, settings.output_sample_rate)
+                yield SarvamSynthesisStream(socket, settings.output_sample_rate, settings.tts_model)
         except _SOCKET_FAILURES as exc:
             raise ProviderError("Sarvam TTS stream failed: " + type(exc).__name__) from None
+        finally:
+            if usage is not None:
+                usage.tts_socket(settings.tts_model, language, monotonic() - started)
