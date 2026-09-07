@@ -25,6 +25,7 @@ from agent_tools import tool
 from voice_agent.personas.models import ToolAudit, ToolCall
 from voice_agent.personas.scheduling import parse_callback
 from voice_agent.shared.models import CallSession
+from voice_agent.shared.usage import current_usage
 
 # Bounds one turn's tool activity. Each round is an extra model round trip the caller
 # waits through in silence, so the budget is small on purpose.
@@ -152,12 +153,21 @@ class ActionGate:
 
     def _refuse(self, name: str, reason: str) -> str:
         self._session.conversation.tool_audit.append(ToolAudit(name, False, reason))
+        self._count(name, False)
         return json.dumps({"ok": False, "error": reason})
 
     def _allow(self, name: str, payload: Dict[str, Any]) -> str:
         detail = json.dumps(payload)
         self._session.conversation.tool_audit.append(ToolAudit(name, True, detail))
+        self._count(name, True)
         return json.dumps({"ok": True, **payload})
+
+    @staticmethod
+    def _count(name: str, allowed: bool) -> None:
+        """Note the decision on the usage ledger; a refusal costs a round trip too."""
+        usage = current_usage()
+        if usage is not None:
+            usage.tool(name, allowed)
 
     def begin_round(self) -> bool:
         """Consume one tool round; return False once this turn's budget is spent."""
