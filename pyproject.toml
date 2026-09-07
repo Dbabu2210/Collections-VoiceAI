@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voice-agent"
+version = "0.2.0"
+description = "Provider-independent asynchronous call orchestration"
+requires-python = ">=3.11"
+dependencies = [
+    "sarvamai==0.1.32",
+    "httpx>=0.28,<0.29",
+    "websockets>=15,<16",
+    "pydantic>=2.10,<3",
+    "redis>=5,<7",
+    "asyncpg>=0.29,<1",
+]
+
+[project.optional-dependencies]
+vad = ["silero-vad>=6,<7", "torch>=2.2,<3", "numpy>=1.26,<3"]
+demo = ["silero-vad>=6,<7", "torch>=2.2,<3", "numpy>=1.26,<3", "PyAudio>=0.2.14,<0.3"]
+dev = ["ruff>=0.9,<1", "mypy>=1.14,<2", "asyncpg-stubs"]
+
+[tool.setuptools.packages.find]
+include = ["voice_agent*", "tools*"]
+exclude = ["livekit*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["legacy", "myenv"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["voice_agent", "tools"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["silero_vad.*", "torch.*", "numpy.*", "pyaudio.*"]
+ignore_missing_imports = true
