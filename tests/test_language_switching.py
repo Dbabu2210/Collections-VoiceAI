@@ -1,0 +1,197 @@
+"""Which language the agent answers in, and why it stops flapping between two."""
+
+import json
+import pathlib
+import unittest
+from typing import List
+
+from voice_agent.shared.language import apply_transcript_language as heard
+from voice_agent.shared.language import (
+    letter_counts,
+    requested_language,
+    script_language,
+)
+from voice_agent.shared.models import CallRequest, CallSession, Transcript
+
+# Every one of these failed on a live call: the old patterns only matched
+# "speak/talk/reply ... english" word order, in Latin script.
+ASKED_FOR_ENGLISH = (
+    "can you repeat that in English?",
+    "in English please",
+    "English please",
+    "say it in English",
+    "switch to English",
+    "English-ல சொல்லுங்க",
+    "ஆங்கிலத்தில் சொல்லுங்க",
+    "can you tell me the amount in English",
+)
+ASKED_FOR_TAMIL = (
+    "can you speak in Tamil?",
+    "in Tamil please",
+    "தமிழ்ல பேசுங்க",
+    "தமிழில் சொல்லுங்கள்",
+    "Tamil-la sollunga",
+)
+# Naming a language is not asking for one.
+NOT_A_REQUEST = (
+    "My English is not good",
+    "I paid at the English bank branch",
+    "can you tell me the amount again",
+    "நான் ஒரு 50,000 கட்ட முடியும்",
+)
+
+
+def session(language: str = "ta-IN") -> CallSession:
+    return CallSession(CallRequest("call", "account", "Test policy", language=language))
+
+
+def say(state: CallSession, text: str, detected: str = "unknown") -> None:
+    """Feed one caller utterance in, exactly as the transports do."""
+    heard(state, Transcript(text, detected))
+
+
+class RequestTests(unittest.TestCase):
+    def test_every_way_a_caller_asks_for_english_is_understood(self) -> None:
+        for phrase in ASKED_FOR_ENGLISH:
+            with self.subTest(phrase=phrase):
+                self.assertEqual(requested_language(phrase), "en-IN")
+
+    def test_the_same_holds_for_tamil(self) -> None:
+        for phrase in ASKED_FOR_TAMIL:
+            with self.subTest(phrase=phrase):
+                self.assertEqual(requested_language(phrase), "ta-IN")
+
+    def test_mentioning_a_language_is_not_asking_for_it(self) -> None:
+        for phrase in NOT_A_REQUEST:
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(requested_language(phrase))
+
+
+class ScriptTests(unittest.TestCase):
+    def test_letters_are_counted_and_digits_are_not(self) -> None:
+        # "50,000" belongs to neither language; counting it would look like English.
+        self.assertEqual(letter_counts("ஒரு 50,000 கட்ட முடியும்"), (15, 0))
+        self.assertEqual(letter_counts("pay 50,000 rupees"), (0, 9))
+
+    def test_a_clear_majority_is_decisive_and_a_mix_is_not(self) -> None:
+        self.assertEqual(script_language("Hi yaar, who is this?"), ("en-IN", True))
+        self.assertEqual(script_language("வணக்கம், நான் இப்போது பேசுகிறேன்"), ("ta-IN", True))
+        self.assertEqual(script_language("சரி okay என்னால maybe இப்போ கொஞ்சம்"), ("ta-IN", False))
+        self.assertEqual(script_language("Correct தான். ஆனா I am thinking."), ("en-IN", False))
+
+    def test_a_short_utterance_decides_nothing(self) -> None:
+        for filler in ("Yeah", "Um", "சரி", "Hmm", "ok"):
+            with self.subTest(filler=filler):
+                self.assertEqual(script_language(filler), (None, False))
+
+
+class SwitchingTests(unittest.TestCase):
+    def test_asking_for_english_switches_and_then_holds(self) -> None:
+        state = session("ta-IN")
+        say(state, "can you repeat that in English?")
+        self.assertEqual(state.language, "en-IN")
+        self.assertTrue(state.language_pinned)
+        # This is the reported bug: Tamil turns kept dragging it back to Tamil.
+        for _ in range(3):
+            say(state, "சரி, எனக்கு புரியுது, ஆனா கொஞ்சம் நேரம் வேணும்", "ta-IN")
+        self.assertEqual(state.language, "en-IN", "A pinned language is the customer's own")
+        self.assertEqual(state.language_history, ["ta-IN", "en-IN"])
+
+    def test_only_another_request_moves_a_pinned_language(self) -> None:
+        state = session("ta-IN")
+        say(state, "in English please")
+        say(state, "தமிழ்ல பேசுங்க")
+        self.assertEqual(state.language, "ta-IN")
+        self.assertTrue(state.language_pinned)
+
+    def test_a_request_wins_over_the_script_it_arrives_in(self) -> None:
+        # The request is written in Tamil script and asks for English. English wins.
+        state = session("ta-IN")
+        say(state, "எனக்கு புரியல, English-ல சொல்லுங்க ப்ளீஸ்", "ta-IN")
+        self.assertEqual(state.language, "en-IN")
+
+    def test_the_callers_first_clear_turn_settles_the_language_at_once(self) -> None:
+        state = session("ta-IN")
+        say(state, "Hi yaar, who is this?")
+        self.assertEqual(state.language, "en-IN")
+        self.assertTrue(state.language_settled)
+
+    def test_after_that_one_clear_fragment_is_not_enough_to_switch(self) -> None:
+        state = session("ta-IN")
+        say(state, "Hi yaar, who is this?")
+        say(state, "ஒரு நிமிஷம், நான் யோசிச்சு சொல்றேன்", "ta-IN")
+        self.assertEqual(state.language, "en-IN", "One fragment is how the flapping started")
+        say(state, "இப்ப என்னால கட்ட முடியாது, அடுத்த மாசம் பாக்கலாம்", "ta-IN")
+        self.assertEqual(state.language, "ta-IN", "Two consecutive turns is real evidence")
+
+    def test_a_turn_in_the_current_language_resets_the_pending_evidence(self) -> None:
+        state = session("ta-IN")
+        say(state, "Hi yaar, who is this?")
+        say(state, "ஒரு நிமிஷம், நான் யோசிச்சு சொல்றேன்", "ta-IN")
+        say(state, "Sorry, I was saying that I can pay something", "en-IN")
+        say(state, "இப்ப என்னால கட்ட முடியாது, அடுத்த மாசம்", "ta-IN")
+        self.assertEqual(state.language, "en-IN", "The Tamil turns were not consecutive")
+
+    def test_a_genuinely_mixed_sentence_changes_nothing(self) -> None:
+        # Half and half: the caller wants the agent to mix too, not to pick a side.
+        state = session("en-IN")
+        state.language_settled = True
+        self.assertEqual(script_language("நான் இப்ப pay பண்ணனும் but I need some time ok")[0], None)
+        for _ in range(4):
+            say(state, "நான் இப்ப pay பண்ணனும் but I need some time ok", "ta-IN")
+        self.assertEqual(state.language, "en-IN")
+        self.assertEqual(state.language_history, ["en-IN"])
+
+    def test_short_fillers_never_change_anything(self) -> None:
+        state = session("ta-IN")
+        for filler in ("Yeah", "Um", "OK", "Hmm"):
+            say(state, filler, "en-IN")
+        self.assertEqual(state.language, "ta-IN")
+
+
+class LiveCallReplayTests(unittest.TestCase):
+    """Replay the recorded call whose language history has thirteen entries."""
+
+    def setUp(self) -> None:
+        record = pathlib.Path("output/demo/04a6739fd1444c499b392065e0ae1bb9.json")
+        if not record.exists():  # pragma: no cover - the outcome file is not committed
+            self.skipTest("Recorded call not present")
+        self.turns: List[str] = [
+            message["content"]
+            for message in json.loads(record.read_text(encoding="utf-8"))["messages"]
+            if message["role"] == "user"
+        ]
+
+    def test_the_same_call_now_switches_far_less_and_never_on_one_fragment(self) -> None:
+        state = session("ta-IN")
+        for text in self.turns:
+            say(state, text)
+        switches = len(state.language_history) - 1
+        self.assertLess(switches, 8, "The live call made twelve")
+        # Every entry is a real change, never the same language recorded twice running.
+        pairs = list(zip(state.language_history, state.language_history[1:]))
+        self.assertFalse([pair for pair in pairs if pair[0] == pair[1]])
+
+
+class LiveKitParityTests(unittest.TestCase):
+    """The harness must switch on the same evidence, and fix the same words."""
+
+    def setUp(self) -> None:
+        self.source = pathlib.Path("livekit/agent.py").read_text(encoding="utf-8")
+
+    def test_the_harness_uses_the_shared_decision_and_pushes_it_into_the_voice(self) -> None:
+        self.assertIn("apply_transcript_language", self.source)
+        self.assertIn("async def on_user_turn_completed", self.source)
+        # LiveKit fixes the TTS language at construction; without this the voice
+        # stays Tamil after the caller asks for English.
+        self.assertIn("update_options(target_language_code=", self.source)
+
+    def test_the_harness_applies_the_pronunciation_fix_before_synthesis(self) -> None:
+        self.assertIn("def tts_node", self.source)
+        self.assertIn("for_speech(chunk", self.source)
+
+    def test_both_stacks_open_with_the_same_words(self) -> None:
+        self.assertIn(
+            "from voice_agent.personas.prompt import COLLECTIONS_PROMPT, OPENINGS", self.source
+        )
+        self.assertNotIn('"ta-IN": "வணக்கம்', self.source, "The opening is shared, not copied")
