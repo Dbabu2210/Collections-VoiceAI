@@ -22,7 +22,7 @@ demo = ["silero-vad>=6,<7", "torch>=2.2,<3", "numpy>=1.26,<3", "PyAudio>=0.2.14,
 dev = ["ruff>=0.9,<1", "mypy>=1.14,<2", "asyncpg-stubs"]
 
 [tool.setuptools.packages.find]
-include = ["voice_agent*", "tools*"]
+include = ["voice_agent*", "tools*", "agent_tools*"]
 exclude = ["livekit*"]
 
 [tool.ruff]
