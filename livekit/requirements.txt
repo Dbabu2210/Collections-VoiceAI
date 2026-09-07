@@ -1,0 +1,11 @@
+# LiveKit comparison harness only. Install into a SEPARATE virtualenv from the
+# project root requirements.txt: livekit-agents pulls a large dependency tree that
+# the voice_agent runtime does not need.
+#
+#   python3 -m venv livekit/.venv
+#   livekit/.venv/bin/python -m pip install -r livekit/requirements.txt
+#   livekit/.venv/bin/python -m pip install --no-deps -e .
+#
+livekit-agents[codecs,openai]==1.8.0
+livekit-plugins-sarvam==1.8.0
+python-dotenv==1.1.1
