@@ -47,6 +47,9 @@ class Settings:
     max_history_messages: int = 40
     max_reply_chars: int = 8000
     minimum_promise_dpd: int = 1
+    # Per-call usage and duration records, one set of files per day. Set the
+    # directory to an empty string to record nothing.
+    usage_log_dir: str = "output/usage"
     redis_url: str = field(default="redis://localhost:6379/0", repr=False)
     postgres_dsn: str = field(default="", repr=False)
 
@@ -120,6 +123,7 @@ class Settings:
             max_history_messages=int(os.getenv("MAX_HISTORY_MESSAGES", "40")),
             max_reply_chars=int(os.getenv("MAX_REPLY_CHARS", "8000")),
             minimum_promise_dpd=int(os.getenv("MINIMUM_PROMISE_DPD", "1")),
+            usage_log_dir=os.getenv("USAGE_LOG_DIR", "output/usage"),
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             postgres_dsn=os.getenv("POSTGRES_DSN", ""),
         )
