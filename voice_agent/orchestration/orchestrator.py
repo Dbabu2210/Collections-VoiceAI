@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from contextlib import aclosing, asynccontextmanager
+from time import monotonic
 from typing import AsyncIterator, Optional, Sequence, Set, Union
 
 from voice_agent.config import Settings
@@ -23,6 +24,7 @@ from voice_agent.shared.models import (
 from voice_agent.shared.ports import CallTransport, SynthesisStream
 from voice_agent.shared.pronunciation import for_speech
 from voice_agent.shared.streaming import SentenceBuffer
+from voice_agent.shared.usage import current_usage
 
 InputEvent = Optional[Union[CallerInput, SpeechStarted]]
 _LOG = logging.getLogger(__name__)
@@ -126,6 +128,15 @@ class Orchestrator:
             raise ValueError("Language provider returned an empty reply")
 
     async def _opening(self, session: CallSession, transport: CallTransport) -> bool:
+        started = monotonic()
+        usage = current_usage()
+        try:
+            return await self._speak_opening(session, transport)
+        finally:
+            if usage is not None:
+                usage.turn("opening", monotonic() - started, language=session.language)
+
+    async def _speak_opening(self, session: CallSession, transport: CallTransport) -> bool:
         async with asyncio.timeout(self._settings.turn_timeout_seconds):
             # The opening is known in full, so splitting it wins nothing and costs a
             # synthesis round trip mid-greeting. Only the REST bound still applies.
@@ -140,6 +151,27 @@ class Orchestrator:
         return False
 
     async def _turn(
+        self, incoming: CallerInput, session: CallSession, transport: CallTransport
+    ) -> bool:
+        """Handle one caller utterance, recording what the turn cost in wall clock."""
+        started = monotonic()
+        usage = current_usage()
+        try:
+            return await self._handle(incoming, session, transport)
+        finally:
+            # A cancelled turn is still a turn that was paid for, so it is timed in
+            # `finally` and labelled by how it ended.
+            if usage is not None:
+                usage.turn(
+                    "caller",
+                    monotonic() - started,
+                    language=session.language,
+                    persona=session.conversation.persona,
+                    disposition=session.conversation.disposition or None,
+                    continues=incoming.continues or None,
+                )
+
+    async def _handle(
         self, incoming: CallerInput, session: CallSession, transport: CallTransport
     ) -> bool:
         async with asyncio.timeout(self._settings.turn_timeout_seconds):
@@ -228,6 +260,9 @@ class Orchestrator:
                                 session.request.call_id,
                             )
                             reply.cancel()
+                            usage = current_usage()
+                            if usage is not None:
+                                usage.record("turn.interrupted")
                             await transport.interrupt()
                             await asyncio.gather(reply, return_exceptions=True)
                             reply = None

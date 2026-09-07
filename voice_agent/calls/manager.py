@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Optional, Set
 
 from voice_agent.config import Settings
@@ -16,6 +17,7 @@ from voice_agent.shared.models import (
     utc_now,
 )
 from voice_agent.shared.ports import CallTransport, OutcomeRepository, SessionStore
+from voice_agent.shared.usage import CallUsage, UsageWriter, track_call
 from voice_agent.storage.serialization import encode_outcome, encode_session
 
 _LOG = logging.getLogger(__name__)
@@ -39,6 +41,11 @@ class CallManager(ABC):
         self._settings = settings
         self._tasks: Set[asyncio.Task[object]] = set()
         self._closing = False
+        # Usage accounting is local file output, never a dependency of a call: an
+        # empty directory setting turns it off and changes nothing else.
+        self._usage = (
+            UsageWriter(Path(settings.usage_log_dir)) if settings.usage_log_dir.strip() else None
+        )
 
     @property
     def active_calls(self) -> int:
@@ -102,82 +109,99 @@ class CallManager(ABC):
         self._tasks.add(task)
         session = CallSession(request)
         try:
-            cancelled = False
-            admission = asyncio.create_task(self._begin(session))
-            while not admission.done():
-                try:
-                    await asyncio.shield(admission)
-                except asyncio.CancelledError:
-                    cancelled = True
-            admitted = admission.result()
-            if not admitted:
-                if cancelled:
-                    raise asyncio.CancelledError
-                raise DuplicateCall("Call attempt is already recorded")
-            _LOG.info("Call admitted", extra={"call_id": request.call_id})
-            error_code: Optional[str] = None
-            try:
-                if cancelled:
-                    raise asyncio.CancelledError
-                async with asyncio.timeout(self._settings.call_timeout_seconds):
-                    await self.on_started(session)
-                    result = await self.execute(session, transport)
-            except asyncio.CancelledError:
-                cancelled = True
-                error_code = "cancelled"
-                result = SessionResult(CallStatus.CANCELLED, "call_cancelled")
-            except Exception as exc:
-                error_code = type(exc).__name__
-                result = SessionResult(CallStatus.FAILED, "call_failed")
-                # Without the traceback a failure only reports its exception type,
-                # which is not enough to locate it. Stacks carry no customer content.
-                _LOG.warning(
-                    "Call execution failed",
-                    exc_info=exc,
-                    extra={"call_id": request.call_id, "error_code": error_code},
-                )
-            outcome = CallOutcome(
-                request.call_id,
-                request.account_id,
-                result.status,
-                result.disposition,
-                result.summary,
-                session.started_at,
-                utc_now(),
-                tuple(session.messages),
-                error_code,
-                final_language=session.language,
-                language_history=tuple(session.language_history),
-                persona_decisions=tuple(session.conversation.audit),
-                interrupted_turns=session.interrupted_turns,
-                promise_to_pay=session.conversation.confirmed_promise,
-                case_id=request.case_id,
-                tool_calls=tuple(session.conversation.tool_audit),
-            )
-            # A separate owned task allows persistence to finish even when a
-            # disconnect/shutdown cancels the outer task during finalization.
-            finalizer = asyncio.create_task(self._finalize(outcome, transport))
-            while not finalizer.done():
-                try:
-                    await asyncio.shield(finalizer)
-                except asyncio.CancelledError:
-                    cancelled = True
-            finalizer.result()
-            if cancelled:
-                raise asyncio.CancelledError
-            _LOG.info(
-                "Call outcome committed",
-                extra={"call_id": outcome.call_id, "status": outcome.status.value},
-            )
-            return outcome
+            # Set before anything the call spawns, so every provider request this
+            # attempt makes records against this attempt and no other.
+            with track_call(request.call_id, request.account_id, request.case_id) as usage:
+                return await self._run(request, transport, session, usage)
         finally:
             self._tasks.discard(task)
+
+    async def _run(
+        self,
+        request: CallRequest,
+        transport: CallTransport,
+        session: CallSession,
+        usage: CallUsage,
+    ) -> CallOutcome:
+        """Run the admitted attempt itself; the caller owns capacity and accounting."""
+        cancelled = False
+        admission = asyncio.create_task(self._begin(session))
+        while not admission.done():
+            try:
+                await asyncio.shield(admission)
+            except asyncio.CancelledError:
+                cancelled = True
+        admitted = admission.result()
+        if not admitted:
+            if cancelled:
+                raise asyncio.CancelledError
+            raise DuplicateCall("Call attempt is already recorded")
+        _LOG.info("Call admitted", extra={"call_id": request.call_id})
+        error_code: Optional[str] = None
+        try:
+            if cancelled:
+                raise asyncio.CancelledError
+            async with asyncio.timeout(self._settings.call_timeout_seconds):
+                await self.on_started(session)
+                result = await self.execute(session, transport)
+        except asyncio.CancelledError:
+            cancelled = True
+            error_code = "cancelled"
+            result = SessionResult(CallStatus.CANCELLED, "call_cancelled")
+        except Exception as exc:
+            error_code = type(exc).__name__
+            result = SessionResult(CallStatus.FAILED, "call_failed")
+            # Without the traceback a failure only reports its exception type,
+            # which is not enough to locate it. Stacks carry no customer content.
+            _LOG.warning(
+                "Call execution failed",
+                exc_info=exc,
+                extra={"call_id": request.call_id, "error_code": error_code},
+            )
+        outcome = CallOutcome(
+            request.call_id,
+            request.account_id,
+            result.status,
+            result.disposition,
+            result.summary,
+            session.started_at,
+            utc_now(),
+            tuple(session.messages),
+            error_code,
+            final_language=session.language,
+            language_history=tuple(session.language_history),
+            persona_decisions=tuple(session.conversation.audit),
+            interrupted_turns=session.interrupted_turns,
+            promise_to_pay=session.conversation.confirmed_promise,
+            case_id=request.case_id,
+            tool_calls=tuple(session.conversation.tool_audit),
+        )
+        usage.interrupted_turns = session.interrupted_turns
+        usage.finish(outcome.status.value, outcome.disposition, error_code or "")
+        # A separate owned task allows persistence to finish even when a
+        # disconnect/shutdown cancels the outer task during finalization.
+        finalizer = asyncio.create_task(self._finalize(outcome, transport, usage))
+        while not finalizer.done():
+            try:
+                await asyncio.shield(finalizer)
+            except asyncio.CancelledError:
+                cancelled = True
+        finalizer.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        _LOG.info(
+            "Call outcome committed",
+            extra={"call_id": outcome.call_id, "status": outcome.status.value},
+        )
+        return outcome
 
     async def _begin(self, session: CallSession) -> bool:
         async with asyncio.timeout(self._settings.persistence_timeout_seconds):
             return await self._outcomes.begin(session)
 
-    async def _finalize(self, outcome: CallOutcome, transport: CallTransport) -> None:
+    async def _finalize(
+        self, outcome: CallOutcome, transport: CallTransport, usage: CallUsage
+    ) -> None:
         try:
             async with asyncio.timeout(self._settings.persistence_timeout_seconds * 3 + 1):
                 await self.on_finished(outcome)
@@ -187,6 +211,25 @@ class CallManager(ABC):
                     await transport.close()
             except Exception:
                 _LOG.warning("Transport close failed", extra={"call_id": outcome.call_id})
+            finally:
+                # Written last and off the loop: a usage row is a report, and it
+                # must never delay a transport close or fail a committed outcome.
+                if self._usage is not None:
+                    usage.finish(
+                        outcome.status.value, outcome.disposition, outcome.error_code or ""
+                    )
+                    await asyncio.shield(asyncio.to_thread(self._usage.write, usage))
+                    _LOG.info(
+                        "Call %s: %.1fs, %d turns, %d LLM requests, %.0fs streamed to ASR "
+                        "(%.0f%% silence), %d TTS characters",
+                        outcome.call_id,
+                        usage.duration_seconds,
+                        usage.turns,
+                        usage.llm_requests,
+                        usage.asr_stream_audio_seconds,
+                        usage.asr_silence_share * 100,
+                        usage.tts_characters,
+                    )
 
     async def shutdown(self) -> None:
         """Stop admissions, cancel active calls, and await their bounded cleanup."""
