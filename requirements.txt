@@ -1,0 +1,24 @@
+# Complete runtime + microphone demo. Python 3.11+; see tools/demo/README.md.
+# Versions are pinned to the set this repository is verified against. Every entry
+# is imported by the code; nothing here is speculative.
+#
+# The LiveKit comparison harness has its own separate requirements file:
+# see livekit/requirements.txt. Do not install it into this environment.
+
+# --- Sarvam providers and their transport ---
+sarvamai==0.1.32
+httpx==0.28.1
+websockets==15.0.1   # realtime ASR and streaming TTS sockets
+pydantic==2.13.4
+
+# --- Persistence (durable workers only; --durable in the demo) ---
+redis==6.4.0
+asyncpg==0.31.0
+
+# --- Local VAD, used only by the "rest" ASR transport ---
+silero-vad==6.2.1
+torch==2.13.0
+numpy==2.4.6
+
+# --- Microphone demo hardware ---
+PyAudio==0.2.14
