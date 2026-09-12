@@ -52,7 +52,7 @@ from websockets import WebSocketException
 from voice_agent.config import Settings
 from voice_agent.personas.actions import MAX_TOOL_CALLS_PER_ROUND
 from voice_agent.personas.models import ToolCall
-from voice_agent.shared.audio import from_wav, to_wav
+from voice_agent.shared.audio import SILENCE_PEAK, SilenceGate, from_wav, peak_amplitude, to_wav
 from voice_agent.shared.errors import ProviderError
 from voice_agent.shared.models import (
     Audio,
@@ -63,7 +63,7 @@ from voice_agent.shared.models import (
     Transcript,
 )
 from voice_agent.shared.ports import ToolGate
-from voice_agent.shared.usage import SILENCE_PEAK, current_usage, peak_amplitude
+from voice_agent.shared.usage import current_usage
 
 _SOCKET_FAILURES = (ApiError, WebSocketException, httpx.HTTPError, ValidationError, OSError)
 _LOG = logging.getLogger(__name__)
@@ -259,8 +259,24 @@ class SarvamLanguageModel:
                     getattr(reported, "prompt_tokens", None),
                     getattr(reported, "completion_tokens", None),
                     getattr(reported, "total_tokens", None),
+                    self._cached_tokens(reported),
                     tool_round=tool_round,
                 )
+
+    @staticmethod
+    def _cached_tokens(reported: Any) -> Optional[int]:
+        """Return prompt tokens the provider billed as cached, when it says so.
+
+        Sarvam charges a reused prefix at a lower rate but documents no parameter to
+        request it and no field to read it back, so this reads the OpenAI-shaped
+        `prompt_tokens_details.cached_tokens` defensively: an absent or unexpected
+        value records nothing rather than a zero that would read as a cache miss.
+        """
+        details = getattr(reported, "prompt_tokens_details", None)
+        if not isinstance(details, dict):
+            return None
+        value = details.get("cached_tokens")
+        return value if isinstance(value, int) and value >= 0 else None
 
     @staticmethod
     def _merge_tool_deltas(calls: Dict[int, Dict[str, str]], delta: Any) -> None:
@@ -332,28 +348,41 @@ class SarvamTranscriptionStream:
     """One call's realtime ASR socket; Sarvam performs the turn segmentation.
 
     Local VAD must stay off while this runs: two detectors on one stream
-    double-trigger speech onset.
+    double-trigger speech onset. The silence gate is not one: it decides only which
+    captured packets are worth paying to send, never where a turn ends.
     """
 
-    def __init__(self, socket: AsyncSpeechToTextRealtimeStreamingSocketClient) -> None:
-        """Accept a connected socket owned by exactly one call."""
+    def __init__(
+        self,
+        socket: AsyncSpeechToTextRealtimeStreamingSocketClient,
+        gate: Optional[SilenceGate] = None,
+    ) -> None:
+        """Accept a connected socket and the gate owned by exactly this call."""
         self._socket = socket
+        self._gate = gate if gate is not None else SilenceGate(hangover_seconds=0)
 
     async def feed(self, audio: Audio) -> None:
-        """Send one captured PCM packet as base64, applying socket backpressure.
+        """Send the part of one captured packet worth transcribing, with backpressure.
 
-        Every packet sent is billed whether or not it carries speech, so the split
-        is measured here: it is the only place that sees exactly what went out.
+        Every packet sent is billed whether or not it carries speech, so the split is
+        measured here: it is the only place that sees exactly what went out. A packet
+        the gate holds back is billed by nobody and recorded as withheld.
         """
+        packets, withheld = self._gate.push(audio)
         usage = current_usage()
-        if usage is not None:
-            usage.asr_packet(audio.duration_seconds, peak_amplitude(audio.pcm) < SILENCE_PEAK)
-        try:
-            await self._socket.send_realtime_audio_input(
-                RealtimeAudioInput(audio=base64.b64encode(audio.pcm).decode("ascii"))
-            )
-        except _SOCKET_FAILURES as exc:
-            raise ProviderError("Sarvam ASR stream failed: " + type(exc).__name__) from None
+        if usage is not None and withheld:
+            usage.asr_withheld(withheld)
+        for packet in packets:
+            if usage is not None:
+                usage.asr_packet(
+                    packet.duration_seconds, peak_amplitude(packet.pcm) < SILENCE_PEAK
+                )
+            try:
+                await self._socket.send_realtime_audio_input(
+                    RealtimeAudioInput(audio=base64.b64encode(packet.pcm).decode("ascii"))
+                )
+            except _SOCKET_FAILURES as exc:
+                raise ProviderError("Sarvam ASR stream failed: " + type(exc).__name__) from None
 
     async def set_language(self, language: str) -> None:
         """Re-arm detection at the next utterance boundary after an explicit request."""
@@ -423,7 +452,14 @@ class SarvamStreamingRecognizer:
                 sample_rate=str(settings.input_sample_rate),
                 silence_duration_ms=str(settings.asr_silence_ms),
             ) as socket:
-                yield SarvamTranscriptionStream(socket)
+                # One gate per socket: its open/closed state is this call's.
+                yield SarvamTranscriptionStream(
+                    socket,
+                    SilenceGate(
+                        settings.asr_gate_hangover_ms / 1000,
+                        settings.asr_gate_pre_roll_ms / 1000,
+                    ),
+                )
         except _SOCKET_FAILURES as exc:
             raise ProviderError("Sarvam ASR stream failed: " + type(exc).__name__) from None
         finally:
