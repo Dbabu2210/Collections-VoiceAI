@@ -95,19 +95,34 @@ def language_name(code: str) -> str:
     return LANGUAGE_NAMES.get(code, code)
 
 
-def requested_language(text: str) -> Optional[str]:
+def requested_language(text: str, current: Optional[str] = None) -> Optional[str]:
     """Return the language the customer explicitly asked for, or None.
 
     Deliberately generous about word order and script, because the phrasings that
     failed on a live call were ordinary ones: "can you repeat that in English",
     "English-ல சொல்லுங்க", "in Tamil please".
+
+    A caller who names both languages in one breath is complaining about one and
+    asking for the other. "Madam தமிழ்ல பேசுங்க ... எதுக்கு English-ல பேசிட்டு
+    இருக்கீங்க" - speak Tamil, why are you speaking English - names Tamil first and
+    English second, and dictionary order alone used to answer English: the language
+    being complained about, which then pinned the call to it for good.
+
+    Nobody asks for the language they are already being spoken to in, so `current`
+    settles it. Pass the language the agent was using *before* this turn; passing the
+    already-updated one would read the same sentence back the other way round.
     """
+    found = []
     for code, name in _NAMES.items():
         if not re.search(name, text, re.I):
             continue
         if re.search(_ASKING, text, re.I) or re.search(_in_language(name), text, re.I):
-            return code
-    return None
+            found.append(code)
+    if not found:
+        return None
+    if len(found) > 1 and current in found:
+        return next(code for code in found if code != current)
+    return found[0]
 
 
 def letter_counts(text: str) -> Tuple[int, int]:
@@ -172,7 +187,9 @@ def apply_transcript_language(session: CallSession, transcript: Transcript) -> N
     customer asking for English in a Tamil sentence means English.
     """
     text = transcript.text.strip()
-    asked = requested_language(text)
+    # Read before anything below can change it: this is the language being complained
+    # about when the caller names two.
+    asked = requested_language(text, session.language)
     if asked is not None:
         select_language(session, asked, pin=True)
         return
