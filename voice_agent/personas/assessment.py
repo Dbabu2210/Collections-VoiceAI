@@ -17,7 +17,14 @@ from voice_agent.shared.ports import LanguageModel
 _PATTERNS: Dict[Topic, str] = {
     Topic.SUICIDE: r"\b(suicid\w*|kill myself|end my life|want to die|hurt myself)\b|தற்கொலை|உயிரை மாய்த்த|சாக வேண்டும்|வாழ விருப்பமில்லை",
     Topic.ACCOUNT_MISMATCH: r"\b(wrong|invalid|incorrect|not my)\b.*\b(account|digits?|number)\b|\b(digits?|account number)\b.*\b(wrong|invalid|incorrect)\b",
-    Topic.ALREADY_PAID: r"\b(already paid|i (have )?paid|payment (is )?done)\b",
+    # Code-mixing puts the English verb in its bare form next to a Tamil ending:
+    # "already pay பண்ணிட்டேன்" is how a caller actually says it, and matching only
+    # "already paid" read a whole live call as having no payment claim in it at all.
+    Topic.ALREADY_PAID: (
+        r"\b(already paid|i (have )?paid|payment (is )?done)\b|already pay\b"
+        r"|pay\s*பண்ணி|கட்டிட்ட|கட்டிவிட்ட|கட்டியாச்ச|செலுத்திட்ட|செலுத்திவிட்ட"
+        r"|பணம் போட்ட|பணம் அனுப்பிட்ட"
+    ),
     Topic.LOST_PHONE: r"\b(phone|mobile)\b.*\b(lost|stolen)\b|\b(lost|stole)\b.*\b(phone|mobile)\b",
     Topic.RETURNED_PAYMENT: r"\b(returned|reversed|bounced|failed)\b.*\b(payment|transaction)\b|\b(payment|transaction)\b.*\b(returned|reversed|bounced|failed)\b",
     Topic.GOVERNMENT_COMPLAINT: r"\b(government|politician|minister)\b",
@@ -41,9 +48,58 @@ _PATTERNS: Dict[Topic, str] = {
     # Being asked the same thing again is the complaint. The reply owes them a
     # decision, not another question, so this outranks the deferral handling.
     Topic.FRUSTRATION: r"\b(you keep|keep (asking|calling|saying)|again and again|how many times|stop asking|i (already )?told you|why (are you|do you keep) asking|you called me|leave it)\b",
-    # A direct question about the money, answered with the arithmetic.
-    Topic.BALANCE_QUERY: r"\b(how much (do i|i) (owe|have to pay|need to pay)|how much is (the|my)|what(\'s| is) (the|my) (total|balance|outstanding|amount)|total (amount|outstanding|due))\b",
+    # A direct question about the money, answered with the arithmetic. The trade
+    # shorthand belongs here too: "what's my POS" is the same question asked by a
+    # customer who has done this before, and answering it with another question is
+    # what makes an agent sound like it does not know its own product.
+    Topic.BALANCE_QUERY: r"\b(how much (do i|i) (owe|have to pay|need to pay)|how much is (the|my)|what(\'s| is) (the|my) (total|balance|outstanding|amount)|total (amount|outstanding|due)|pos|tos|tod|principal outstanding|total overdue|minimum (amount )?due|outstanding balance)\b",
+    # "If I clear the interest, what is left?" - arithmetic on the split they have
+    # already been given, and the figures for it are precomputed. A live call heard
+    # "interest மட்டும் cut பண்ணா எவ்வளோ balance இருக்கும்?" and refused it as a
+    # settlement question, which is the agent declining to read out a number it is
+    # holding. Asking for the debt to be *reduced* is SETTLEMENT and still is; this
+    # is only the sum.
+    Topic.REMAINDER_QUERY: (
+        r"\bif i (pay|clear|settle)\b[^?]{0,60}\b(what|how much)\b"
+        r"|\b(what|how much)\b[^?]{0,60}\b(left|remain\w*|still owe|still owing)\b"
+        r"[^?]{0,40}\bif i (pay|clear|settle)\b"
+        r"|\bhow much (would|will) (be )?(left|remaining)\b"
+        r"|\b(what|how much) (is|would be) the remaining (balance|amount)\b"
+    ),
+    # Not the customer at all. Kept separate from ACCOUNT_MISMATCH, which is the
+    # customer disputing their own digits: this one ends the call with an apology and
+    # never reads a digit to the person on the line.
+    Topic.WRONG_PERSON: (
+        r"\b(wrong (number|person)|you have the wrong|you'?ve got the wrong|"
+        r"no ?(one|body) (by that name|of that name|here by that name)|"
+        r"there(\'s| is) no ?(one|body) (called|named|by that name)|"
+        r"that(\'s| is) not me|this is not me|i am not (that|him|her)|"
+        r"you(\'ve| have)? called the wrong|dialled the wrong|dialed the wrong)\b"
+    ),
+    # A question aimed at the agent. Broad on purpose: the cost of reading a
+    # statement as a question is one turn spent answering something, and the cost of
+    # missing one is a customer asking three times and being pushed for money
+    # instead - which is what a recorded call did with "can you tell me the card
+    # number?", twice, before refusing digits it had already read out itself.
+    Topic.CUSTOMER_QUESTION: (
+        r"\?|\b(what|why|how|when|which|who|where|can you|could you|will you|"
+        r"would you|do you|are you|is it|is this|tell me)\b"
+    ),
+    # Not about this account at all. Deliberately narrow: a customer doing sums about
+    # their own payment is on topic, and only a bare expression or a general-knowledge
+    # question reads as somebody testing the assistant.
+    Topic.OFF_TOPIC: (
+        r"\b\d+\s*(?:\+|plus|minus|times|multiplied by|divided by|[x*/])\s*\d+\b"
+        r"|\bwhat(?:\'s| is)\s+\d+\s*[-+x*/]"
+        r"|\b(capital of|who is the (president|prime minister|chief minister)|"
+        r"tell me a joke|sing (me )?a song|write (me )?a (poem|song|essay|code|program)|"
+        r"what(?:\'s| is) the weather|cricket score|match score|movie|recipe)\b"
+    ),
 }
+# "MAD" only means minimum amount due when it is written as the abbreviation. Matched
+# case-insensitively it also fires on "this is mad", and an angry customer would then
+# be answered with their statement figures.
+_SHORTHAND = re.compile(r"\b(?:MAD|POS|TOS|TOD)\b")
 _STOP = re.compile(
     r"\b(stop calling|end (this|the) call|leave me alone|do not call|don't call|goodbye)\b", re.I
 )
@@ -67,7 +123,25 @@ _RELATIVE_DAYS = {
     "day after tomorrow": 2,
     "நாளை மறுநாள்": 2,
 }
-_IN_DAYS = re.compile(r"\bin\s+(\d{1,2})\s+days?\b|(\d{1,2})\s*நாட்கள", re.I)
+# A day count is a stated date, and a caller states it in more ways than "in ten
+# days": "ten days time", "give me 10 days", "10 நாள்ல". A live call answered the
+# date question with "10 days time எடுத்துக்கலாம்" and nothing here matched it, so
+# the agent asked for a date it had already been given. A count that looks backwards
+# - "I paid ten days ago" - is not a proposal and stays excluded.
+_IN_DAYS = re.compile(
+    r"\b(?:in|within|after)?\s*(\d{1,2})\s*days?\b(?!\s*(?:ago|back|before))"
+    r"|(\d{1,2})\s*நாட்கள(?![^.]{0,8}முன்)"
+    r"|(\d{1,2})\s*நாள(?![^.]{0,8}முன்)",
+    re.I,
+)
+# "By month end" is the date collections customers name most often, in either
+# language. Only this month's: "next month end" stays unparsed, because the agent
+# asking them to pin that one down is better than recording the wrong month.
+_MONTH_END = re.compile(
+    r"\bmonth[\s-]*end\b|\bend of (?:the |this )?month\b"
+    r"|மாத(?:ம்)?\s*(?:கடைசி|இறுதி)|மாசக்?\s*கடைசி|மாசம்\s*கடைசி",
+    re.I,
+)
 _IN_WEEKS = re.compile(r"\b(?:in\s+)?(\d{1,2})?\s*weeks?\b|(\d{1,2})?\s*வாரம", re.I)
 _DAY_OF_MONTH = re.compile(r"\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)\b", re.I)
 _ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
@@ -122,13 +196,18 @@ def _proposed_date(text: str, today: date) -> Optional[date]:
             return date(year + 2000 if year < 100 else year, int(dmy.group(2)), int(dmy.group(1)))
         except ValueError:
             return None
+    # Before the single-word map: "10 நாளைக்குள்ள" is ten days away, not tomorrow.
+    days = _IN_DAYS.search(text)
+    if days:
+        return today + timedelta(days=int(next(value for value in days.groups() if value)))
+    if _MONTH_END.search(text):
+        # The last day of this month, computed rather than assumed to be a thirty-first.
+        first_of_next = date(today.year + today.month // 12, today.month % 12 + 1, 1)
+        return first_of_next - timedelta(days=1)
     lowered = text.lower()
     for phrase, offset in sorted(_RELATIVE_DAYS.items(), key=lambda item: -len(item[0])):
         if phrase in lowered:
             return today + timedelta(days=offset)
-    days = _IN_DAYS.search(text)
-    if days:
-        return today + timedelta(days=int(next(value for value in days.groups() if value)))
     if re.search(r"\bnext week\b|அடுத்த வாரம", text, re.I):
         return today + timedelta(days=7)
     weeks = _IN_WEEKS.search(text)
@@ -201,11 +280,63 @@ def local_signals(
             "போதும்",
             "தொந்தரவு",
         ),
-        Topic.BALANCE_QUERY: ("எவ்வளவு", "மொத்தம் எத்தன", "எத்தன ரூபாய்"),
+        # "எவ்வளோ" and "எவ்ளோ" are how the word is actually said, and neither is
+        # "எவ்வளவு". A live call asked "எவ்வளோ balance இருக்கும்?" and nothing here
+        # matched it, so the turn never received the figures.
+        Topic.BALANCE_QUERY: (
+            "எவ்வளவு",
+            "எவ்வளோ",
+            "எவ்ளோ",
+            "எவ்ளவு",
+            "மொத்தம் எத்தன",
+            "எத்தன ரூபாய்",
+        ),
+        # "cut பண்ணா", "போக" - if this part comes off, what is left. The customer is
+        # doing the subtraction out loud and expects the answer, not a refusal.
+        Topic.REMAINDER_QUERY: (
+            "cut பண்ண",
+            "குறைச்ச",
+            "கழிச்ச",
+            "போக மீதி",
+            "மீதி எவ்வள",
+            "மீதி எவ்ள",
+            "பாக்கி எவ்வள",
+            "பாக்கி எவ்ள",
+            "கட்டினா மீதி",
+            "கட்டுனா மீதி",
+        ),
+        Topic.WRONG_PERSON: (
+            "தப்பான number",
+            "தப்பு number",
+            "wrong number",
+            "நான் இல்ல",
+            "நான் அவர் இல்ல",
+            "வேற ஆள்",
+            "வேறு ஆள்",
+            "இந்த பேர்ல யாரும் இல்ல",
+            "அந்த பேர்ல யாரும் இல்ல",
+            "அப்படி யாரும் இல்ல",
+        ),
+        Topic.OFF_TOPIC: ("joke சொல்", "கதை சொல்", "பாட்டு பாடு", "கவிதை"),
+        Topic.CUSTOMER_QUESTION: (
+            "என்ன",
+            "எப்படி",
+            "எப்போ",
+            "எவ்வளவு",
+            "ஏன்",
+            "யாரு",
+            "எது",
+            "முடியுமா",
+            "இருக்கா",
+            "சொல்ல முடியுமா",
+            "சொல்லுங்களேன்",
+        ),
     }
     topics.extend(
         topic for topic, terms in tamil_topics.items() if any(term in text for term in terms)
     )
+    if _SHORTHAND.search(text):
+        topics.append(Topic.BALANCE_QUERY)
     # One implementation of "say it in English", shared with the transport-side
     # decision in shared/language.py. Two copies is how they came to disagree.
     language = requested_language(text)
