@@ -221,13 +221,14 @@ class CallManager(ABC):
                     await asyncio.shield(asyncio.to_thread(self._usage.write, usage))
                     _LOG.info(
                         "Call %s: %.1fs, %d turns, %d LLM requests, %.0fs streamed to ASR "
-                        "(%.0f%% silence), %d TTS characters",
+                        "(%.0f%% silence, %.0fs withheld), %d TTS characters",
                         outcome.call_id,
                         usage.duration_seconds,
                         usage.turns,
                         usage.llm_requests,
                         usage.asr_stream_audio_seconds,
                         usage.asr_silence_share * 100,
+                        usage.asr_stream_withheld_seconds,
                         usage.tts_characters,
                     )
 
