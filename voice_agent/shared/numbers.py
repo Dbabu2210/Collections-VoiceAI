@@ -82,29 +82,45 @@ def _under_thousand(value: int) -> str:
     return words + (" and " + _under_hundred(rest) if rest else "")
 
 
-def in_words(value: int) -> str:
-    """Return an integer in Indian-system English words: crore, lakh, thousand.
-
-    "One lakh three thousand five hundred and fifty-eight", not "one hundred and three
-    thousand": the customer is in India and the grouping they expect is the local one.
-    """
+def _groups(value: int) -> List[str]:
+    """Return one phrase per Indian grouping, largest first."""
     if value < 0:
         raise ValueError("Spoken amounts are never negative")
     if value < 1000:
-        return _under_thousand(value)
+        return [_under_thousand(value)]
     parts: List[str] = []
     crore, value = divmod(value, 10_000_000)
     lakh, value = divmod(value, 100_000)
     thousand, rest = divmod(value, 1000)
     if crore:
-        parts.append(in_words(crore) + " crore")
+        parts.append(" ".join(_groups(crore)) + " crore")
     if lakh:
         parts.append(_under_thousand(lakh) + " lakh")
     if thousand:
         parts.append(_under_thousand(thousand) + " thousand")
     if rest:
         parts.append(_under_thousand(rest))
-    return " ".join(parts)
+    return parts
+
+
+def in_words(value: int) -> str:
+    """Return an integer in Indian-system English words: crore, lakh, thousand.
+
+    "One lakh three thousand five hundred and fifty-eight", not "one hundred and three
+    thousand": the customer is in India and the grouping they expect is the local one.
+    """
+    return " ".join(_groups(value))
+
+
+def grouped_words(value: int) -> str:
+    """Return the same words with a comma between each group.
+
+    A six-figure balance said in one breath - "two lakh twenty-seven thousand eight
+    hundred and seventy-seven" - is a wall of words the customer has to unpick while
+    the voice carries on. The commas are pauses to the synthesizer, so the figure
+    arrives in the three pieces a person would actually say it in.
+    """
+    return ", ".join(_groups(value))
 
 
 def rupees(amount: Decimal) -> str:
@@ -115,6 +131,42 @@ def rupees(amount: Decimal) -> str:
     larger than the figure recorded.
     """
     return in_words(int(amount)) + " rupees"
+
+
+def spoken_rupees(amount: Decimal) -> str:
+    """Return a rupee figure as words with the grouping pauses, without the paise."""
+    return grouped_words(int(amount)) + " rupees"
+
+
+def overdue_phrase(days: int) -> str:
+    """Return how long the account has been overdue, the way a person would say it.
+
+    The allocation file holds accounts at 2029, 6392 and 6900 days past due, and
+    "six thousand, three hundred and ninety-two days overdue" is not a sentence
+    anybody says or hears. Past a couple of months the unit changes: months, then
+    years. The figure is rounded and hedged - "about", "more than" - because a
+    rounded number stated as exact is the one kind of imprecision that matters here.
+    """
+    if days < 0:
+        raise ValueError("An overdue period is never negative")
+    if days < 60:
+        return in_words(days) + " days"
+    if days < 730:
+        return "about " + in_words(round(days / 30)) + " months"
+    return "more than " + in_words(days // 365) + " years"
+
+
+def balance_phrase(amount: Decimal, language: str) -> str:
+    """Return the whole "you owe this much" phrase, in the language of the call.
+
+    The Tamil half is deliberately code-mixed. "நிலுவை இருக்கு" is the dictionary
+    sentence; what a customer says, and what a collections agent says back, is
+    "balance இருக்கு" with the figure in English number words in front of it. Written
+    Tamil here is what makes the agent sound like a letter being read out.
+    """
+    if language == "ta-IN":
+        return spoken_rupees(amount) + " balance இருக்கு"
+    return spoken_rupees(amount) + " outstanding"
 
 
 def ordinal(day: int) -> str:
