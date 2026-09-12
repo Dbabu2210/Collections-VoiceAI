@@ -7,7 +7,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Topic(str, Enum):
@@ -41,6 +41,22 @@ class Topic(str, Enum):
     FRUSTRATION = "frustration"
     # "How much do I owe?": answered with the arithmetic, not another question.
     BALANCE_QUERY = "balance_query"
+    # "If I clear the interest, how much is left?" - the customer doing arithmetic on
+    # the split they were just given. Distinct from SETTLEMENT, which is asking for
+    # part of the debt to be written off: this one is answered with the figures,
+    # because refusing it reads as the agent not knowing its own account.
+    REMAINDER_QUERY = "remainder_query"
+    # "Wrong number", "no one by that name here": the person on the line is not the
+    # customer. Distinct from ACCOUNT_MISMATCH, which is the customer disputing the
+    # digits of their own account, and handled the opposite way - nothing is read
+    # back to a stranger, the call apologizes and ends.
+    WRONG_PERSON = "wrong_person"
+    # Arithmetic, general knowledge, a joke, the weather. Nothing to do with this
+    # account, and answering it turns a collections call into a chat assistant.
+    OFF_TOPIC = "off_topic"
+    # They asked something of their own. Not a topic so much as a direction: this turn
+    # owes them an answer, and it is not a turn on which to push for a payment.
+    CUSTOMER_QUESTION = "customer_question"
 
 
 class Assessment(BaseModel):
@@ -56,6 +72,62 @@ class Assessment(BaseModel):
     confirms_proposal: bool = False
     declines_proposal: bool = False
     needs_clarification: bool = False
+
+
+class CustomerProfile(BaseModel):
+    """Who this call is for: the name spoken aloud and the account they recognize.
+
+    TRAI requires the customer to hear who is calling, on whose behalf, and about
+    which account before anything else is discussed, so the opening cannot be built
+    from a masked row alone - it needs a name and a reference the customer will
+    recognize as theirs.
+
+    Only what is actually said out loud is kept. The name, an optional honorific, a
+    masked tail, and the product are enough to greet somebody correctly; addresses,
+    phone numbers, employers and full account numbers stay in the source file.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    name: str = Field(min_length=1, max_length=120)
+    # Never inferred from the name. Guessing a customer's gender from "RAGHU G S" and
+    # addressing them by that guess is worse than using no honorific at all, so this
+    # is supplied by the record or left out, and the greeting adapts either way.
+    salutation: Optional[str] = Field(default=None, pattern=r"^(?:Mr|Ms|Mrs|Dr)$")
+    # The digits the customer recognizes, already masked by the adapter: a card tail
+    # for a card, an account tail for a loan. Never a full number.
+    account_tail: Optional[str] = Field(default=None, pattern=r"^\d{4}$")
+    # "credit card", "personal loan": what the customer calls the thing being
+    # discussed, so the opening names it rather than saying "your account".
+    product: Optional[str] = Field(default=None, max_length=60)
+
+    @field_validator("name", "product", mode="before")
+    @classmethod
+    def _readable(cls, value: object) -> object:
+        """Collapse the source file's spacing and shouting into a speakable name.
+
+        Allocation dumps carry "SHANKAR DAYAL  DEEPAK". Read aloud that is still the
+        right name, but it is title case that survives a text-to-speech voice and an
+        operator's screen equally well.
+        """
+        if not isinstance(value, str):
+            return value
+        collapsed = " ".join(value.split())
+        return collapsed.title() if collapsed.isupper() else collapsed
+
+    @property
+    def spoken_name(self) -> str:
+        """Return the single name to greet them with.
+
+        The first name only: "Hi Shankar" is a greeting, "Hi Shankar Dayal Deepak" is
+        a database row. The full name is kept for the identity question, where saying
+        all of it is the point.
+        """
+        return self.name.split()[0]
+
+    @property
+    def formal_name(self) -> str:
+        """Return the honorific and full name, or the full name when none is known."""
+        return (self.salutation + ". " + self.name) if self.salutation else self.name
 
 
 class PaymentStatus(str, Enum):
@@ -74,6 +146,9 @@ class AccountEvidence(BaseModel):
     account_id: str
     bank_name: str = "Demo Bank"
     last_four: Optional[str] = Field(default=None, pattern=r"^\d{4}$")
+    # Present when the source record names the customer. Absent records still work:
+    # the greeting falls back to one that identifies the bank without a name.
+    customer: Optional[CustomerProfile] = None
     customer_age: Optional[int] = Field(default=None, ge=0, le=120)
     payment_status: PaymentStatus = PaymentStatus.UNKNOWN
     payment_reference: Optional[str] = None
@@ -87,6 +162,12 @@ class AccountEvidence(BaseModel):
     principal_amount: Optional[Decimal] = Field(default=None, ge=0)
     historical_payment_amount: Optional[Decimal] = Field(default=None, ge=0)
     historical_payment_date: Optional[str] = None
+    # The figures a customer who knows the trade asks for by name: MAD on a card
+    # statement, the total overdue, the instalment on a loan. Supplied or unknown,
+    # never derived - an invented minimum due is a wrong figure spoken to a customer.
+    minimum_due: Optional[Decimal] = Field(default=None, ge=0)
+    total_overdue: Optional[Decimal] = Field(default=None, ge=0)
+    emi_amount: Optional[Decimal] = Field(default=None, ge=0)
 
 
 @dataclass(frozen=True)
@@ -156,6 +237,10 @@ class ConversationState:
     # How many times this call has asked the customer to name a callback time. Asking
     # a third time is what turned a deferral into a complaint.
     callback_asks: int = 0
+    # How many times this call has asked what they can pay. A recorded call asked it
+    # four times in the same words - "இப்போதைக்கு எவ்வளவு கட்ட முடியும்?" - because
+    # nothing counted the asking. Each step of this changes what the next turn does.
+    payment_asks: int = 0
     # Set by ActionGate once a handoff is recorded, so the model cannot promise a
     # specialist repeatedly and no turn claims a transfer that never happens.
     handoff_requested: bool = False
@@ -172,9 +257,26 @@ class ConversationState:
 
 @dataclass(frozen=True)
 class Guidance:
-    """Policy instructions for the reply; terminal means end after speaking it."""
+    """Policy instructions for the reply; terminal means end after speaking it.
+
+    The two prompt halves are split by how often they change, because the provider
+    bills a reused prefix at a lower rate. `prompt` is identical on every turn of
+    every call and belongs at the front of the request; `turn` holds the clock, the
+    handling instructions, and the evidence, which differ each time.
+    """
 
     prompt: str
     terminal: bool = False
     requests_promise_confirmation: bool = False
     spoken_override: Optional[str] = None
+    turn: str = ""
+
+    @property
+    def full_prompt(self) -> str:
+        """Return both halves in reading order, for inspection and assertions.
+
+        A request must still send them as separate messages with the history in
+        between. Joining them here and sending that is exactly the shape that makes
+        every turn a cache miss, so nothing on the call path uses this.
+        """
+        return self.prompt + self.turn
