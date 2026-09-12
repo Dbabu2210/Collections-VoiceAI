@@ -7,11 +7,12 @@ the per-turn audit trail.
 """
 
 import json
+import re
 from datetime import date
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from voice_agent.personas.actions import ActionGate
-from voice_agent.personas.amounts import breakdown
+from voice_agent.personas.amounts import breakdown, owed_instruction
 from voice_agent.personas.assessment import TurnAnalyzer
 from voice_agent.personas.evidence import EvidenceStore
 from voice_agent.personas.models import (
@@ -23,13 +24,36 @@ from voice_agent.personas.models import (
 from voice_agent.personas.promises import PromisePolicy
 from voice_agent.personas.prompt import COLLECTIONS_PROMPT
 from voice_agent.personas.scheduling import clock, next_working_day, spoken_date
+from voice_agent.personas.spoken import WRONG_NUMBER_CLOSE
 from voice_agent.shared.language import language_name, select_language
-from voice_agent.shared.models import CallSession
+from voice_agent.shared.models import CallSession, Role
+from voice_agent.shared.numbers import balance_phrase, overdue_phrase, spoken_rupees
 
 # Past this many days overdue the figure is worth stating once during a deflection.
 # It is a disclosure threshold, not a collection tactic: below it the number adds
 # nothing the customer does not already know.
 LONG_OVERDUE_DAYS = 90
+
+_QUESTION = re.compile(r"[^.!?…]*\?")
+
+
+def last_question(session: CallSession) -> str:
+    """Return the question the agent's own previous turn ended on, if it asked one.
+
+    A recorded call asked the same question four turns running, in identical words,
+    while the customer answered something different each time. The prompt already
+    forbids that and the model did it anyway, because a rule about repetition is
+    abstract and the sentence it is about is not. Handing the sentence back is what
+    makes the rule enforceable.
+
+    This is the agent's own text, never the customer's, so it is safe to quote into
+    the instructions.
+    """
+    for message in reversed(session.messages):
+        if message.role is Role.ASSISTANT:
+            asked = _QUESTION.findall(message.content)
+            return asked[-1].strip() if asked else ""
+    return ""
 
 
 def close_with_a_callback(today: date) -> str:
@@ -82,9 +106,11 @@ class PersonaService:
         evidence = await self._evidence.get(session.request.account_id)
         if evidence.account_id != session.request.account_id:
             raise ValueError("Evidence adapter returned another account")
-        # The customer's own words, so this pins the language exactly as the
-        # transport-side check does. Both paths run; whichever sees it first wins.
-        if assessment.requested_language is not None:
+        # The transport-side check runs first and knows which language the call was
+        # already in, which is what tells a request apart from a complaint about the
+        # language being spoken. This path only covers what that one missed, so it
+        # never overrides a choice already pinned from the customer's own words.
+        if assessment.requested_language is not None and not session.language_pinned:
             select_language(session, assessment.requested_language, pin=True)
         topics = set(assessment.topics)
         state = session.conversation
@@ -93,6 +119,8 @@ class PersonaService:
         instructions: List[str] = []
         terminal = False
         confirmation = False
+        # Set only where the exact words are compliance text rather than conversation.
+        spoken: Optional[str] = None
         age = (
             evidence.customer_age if evidence.customer_age is not None else assessment.customer_age
         )
@@ -110,6 +138,22 @@ class PersonaService:
             instructions.append(
                 "Collection is suspended for the rest of this call. No transfer or emergency "
                 "dispatch capability is connected, so never say help is on the way."
+            )
+        elif Topic.WRONG_PERSON in topics:
+            # Not the customer. Nothing may be confirmed, denied, or read out to them,
+            # so the apology is spoken verbatim and the call ends on it: there is no
+            # turn here for the model to get wrong, and every extra question asked of
+            # a stranger is a disclosure waiting to happen.
+            handling = "careful_verifier"
+            state.collection_paused = True
+            state.disposition = "wrong_number"
+            terminal = True
+            spoken = WRONG_NUMBER_CLOSE.get(session.language)
+            instructions.append(
+                "The person on the line says they are not the customer. Believe them. "
+                "Apologize once for the mistake, thank them for their time, and end. "
+                "Share nothing about the account, read no digits back, ask nothing, and "
+                "do not ask them to pass on a message."
             )
         elif assessment.wants_to_end:
             state.disposition = "customer_requested_stop"
@@ -179,10 +223,14 @@ class PersonaService:
                 if not state.dpd_stated:
                     state.dpd_stated = True
                     instructions.append(
+                        # In those words, not in days. The allocation file holds
+                        # accounts at 6392 days past due, and nobody says or hears
+                        # "six thousand three hundred and ninety-two days".
                         "Accept that now is difficult, then say once that the account is "
-                        + str(evidence.dpd)
-                        + " days overdue, and ask what date they could manage. State the "
-                        "number plainly as context, never as a threat or a deadline."
+                        + overdue_phrase(evidence.dpd)
+                        + " past due, in exactly those words, and ask what date they "
+                        "could manage. State it plainly as context, never as a threat "
+                        "or a deadline."
                     )
                 elif state.delay_requests >= 2:
                     state.disposition = "callback_requested"
@@ -227,47 +275,112 @@ class PersonaService:
         elif Topic.CONTRADICTION in topics:
             handling = "careful_verifier"
 
+        # Only when nothing else was said. A customer who adds "and what is two plus
+        # two" to a real question about their account gets the real question answered;
+        # the guard is for the turn that is nothing but the test.
+        chatter = {Topic.OFF_TOPIC, Topic.GENERAL, Topic.SARCASM, Topic.CUSTOMER_QUESTION}
+        if not terminal and Topic.OFF_TOPIC in topics and topics <= chatter:
+            instructions.append(
+                "They asked something that has nothing to do with this account - "
+                "arithmetic, general knowledge, or something to write. Do not answer "
+                "it, however easy it is. One short sentence saying you can only help "
+                "with this account and the payment on it, then ask your one question "
+                "about the account."
+            )
+        elif not terminal and Topic.CUSTOMER_QUESTION in topics:
+            # They asked; the turn owes them an answer before anything else. A
+            # recorded call answered "can you tell me the card number?" by asking for
+            # a payment, twice, and the customer simply asked again.
+            instructions.append(
+                "They asked you something. Answer that first, in one short sentence, "
+                "from the evidence you have. If the answer is not in your evidence, say "
+                "plainly that you do not have it and that a colleague can confirm it. "
+                "Never answer their question with a question of your own."
+            )
+
         # The arithmetic is done here, not by the model. A wrong balance spoken to a
         # customer is a compliance problem, so the figures are computed and quoted.
         balance = breakdown(evidence)
         offered = assessment.proposed_amount
+        # "Say the balance once" is a rule about what the customer has heard, and the
+        # flag only knew about the turns where the instruction below fired. On a live
+        # call the model read the figure out of the evidence block on its own first
+        # turn, the flag stayed false, and two turns later this told it to give the
+        # whole breakdown again - which it did, in almost the same words. So the
+        # transcript is what decides: if the figure has been said, it has been said.
+        if balance is not None and not state.amount_explained:
+            said = spoken_rupees(balance.outstanding)
+            state.amount_explained = any(
+                message.role is Role.ASSISTANT and said in message.content
+                for message in session.messages
+            )
+        # Set by whichever branch below put figures in front of the customer, so the
+        # minimum due is offered alongside them and never on its own.
+        quoted_the_money = False
         if balance is not None and not terminal and not state.collection_paused:
             if offered is not None and offered <= balance.outstanding:
                 instructions.append(
                     "They have offered "
-                    + str(offered)
-                    + " rupees. Say plainly what that leaves: "
-                    + str(balance.remaining_after(offered))
-                    + " rupees still outstanding. Use that figure exactly as given; do not "
-                    "work the subtraction out yourself."
+                    + spoken_rupees(offered)
+                    + ". Say plainly what that leaves: "
+                    + balance_phrase(balance.remaining_after(offered), session.language)
+                    + ". Say those words as they are written here; do not read the digits "
+                    "out and do not work the subtraction out yourself."
+                )
+            elif Topic.REMAINDER_QUERY in topics and balance.spoken_split is not None:
+                # Before the general balance answer, because it is the same question
+                # asked more precisely, and answering both puts five figures into a
+                # turn that is allowed two sentences. A live call answered this one
+                # by saying it could not give settlement figures - while holding both
+                # halves of the split it had read out a turn earlier. The arithmetic
+                # is theirs to have; only the waiver is not.
+                principal, charges = balance.spoken_split
+                quoted_the_money = True
+                opening = ""
+                if not state.amount_explained:
+                    state.amount_explained = True
+                    opening = owed_instruction(balance, session.language) + " Then answer "
+                instructions.append(
+                    (opening or "They are working out ")
+                    + "what a part payment would leave, with these figures and nothing "
+                    "else: paying the principal leaves "
+                    + spoken_rupees(charges)
+                    + ", which is the interest and charges; clearing the interest and "
+                    "charges leaves "
+                    + spoken_rupees(principal)
+                    + ", which is the principal. Give them the one they asked about, in "
+                    "words. This is their own arithmetic on figures you already have, so "
+                    "do not refuse it and do not call it a settlement. Only if they go on "
+                    "to ask for part of what they owe to be written off do you say you "
+                    "cannot approve that."
                 )
             elif Topic.BALANCE_QUERY in topics or (
                 not state.amount_explained
                 and bool(topics & {Topic.SETTLEMENT, Topic.PAYMENT_METHOD, Topic.PROMISE_TO_PAY})
             ):
                 state.amount_explained = True
-                if balance.charges is not None:
-                    instructions.append(
-                        "Give them the money clearly, once: "
-                        + str(balance.outstanding)
-                        + " rupees outstanding in total, of which "
-                        + str(balance.principal)
-                        + " is the principal and "
-                        + str(balance.charges)
-                        + " is interest, fees and charges together. You may leave out the "
-                        "paise, but never change a rupee figure and never add a figure that "
-                        "is not here. Then ask what part of it they could manage."
-                    )
-                else:
-                    instructions.append(
-                        "State the total outstanding once: "
-                        + str(balance.outstanding)
-                        + " rupees. The principal split is not in the evidence, so do not "
-                        "state or estimate one. Then ask what part of it they could manage."
-                    )
+                quoted_the_money = True
+                instructions.append(
+                    owed_instruction(balance, session.language)
+                    + " Then ask what part of it they could manage."
+                )
+            if quoted_the_money and balance.minimum_due is not None:
+                instructions.append(
+                    "If they ask for the minimum due or the MAD, it is "
+                    + spoken_rupees(balance.minimum_due)
+                    + ". Say that it is the smallest payment the statement asks for, "
+                    "not a settlement, and that the rest stays outstanding."
+                )
 
-        if terminal:
-            instructions.append("End the call after this reply. Do not ask another question.")
+        asked = last_question(session)
+        if asked and not terminal:
+            instructions.append(
+                'Your previous turn ended with this question: "'
+                + asked
+                + '" You have their answer to it, whatever it was. Do not ask it again - '
+                "not in these words, not reworded, and not in the other language. Either "
+                "ask something that moves this forward, or say what happens next."
+            )
 
         promise_guidance = None
         if not terminal:
@@ -277,6 +390,20 @@ class PersonaService:
             if promise_guidance is not None:
                 instructions.append(promise_guidance.prompt)
                 confirmation = promise_guidance.requests_promise_confirmation
+                if promise_guidance.terminal:
+                    # Only the ladder's last step ends the call, and it ends it by
+                    # committing to a callback. A live call hung up in the middle of
+                    # asking for a date, because the ask count had reached its limit
+                    # on an earlier turn and this test was the count rather than the
+                    # instruction actually given: the customer heard a question and
+                    # then the line go dead.
+                    terminal = True
+                    state.disposition = "callback_requested"
+
+        # Last, so a turn that only became terminal in the promise ladder still says
+        # so. The model is told to end the call on the same turn it is told to close.
+        if terminal:
+            instructions.append("End the call after this reply. Do not ask another question.")
 
         state.persona = handling
         state.audit.append(
@@ -297,6 +424,16 @@ class PersonaService:
             facts["authorized_settlement_terms"] = evidence.settlement_description
         if not state.collection_paused and not terminal:
             facts.update(json.loads(evidence.model_dump_json(include={"dpd"})))
+            if evidence.last_four:
+                # Spaced, because this is read out a digit at a time. Named so the
+                # model can tell it apart from a number it must not say: a call
+                # refused to repeat these three times running, on security grounds,
+                # after having already read them out in its own greeting.
+                facts["account_last_four_may_be_repeated"] = " ".join(evidence.last_four)
+            if evidence.customer is not None:
+                # Only once identity handling has not paused the call: a name is the
+                # one detail that must never reach somebody who said it is not theirs.
+                facts["customer_name"] = evidence.customer.spoken_name
             if balance is not None:
                 # Quoted as strings from one computation, so the prompt cannot carry
                 # both 26524.40 and the float repr 26524.400000000001 of the same money.
@@ -315,9 +452,13 @@ class PersonaService:
         # The language directive goes last: it is the instruction most often lost in a
         # long English prompt, and the caller hears the failure immediately.
         language = language_name(session.language)
-        prompt = (
-            COLLECTIONS_PROMPT
-            + wall_clock.describe()
+        # Everything from here on differs turn by turn - the clock to the minute, the
+        # handling instructions, this account's figures - so it is kept out of the
+        # static prompt and returned separately. The orchestrator places it after the
+        # history, which leaves the whole conversation so far inside the prefix the
+        # provider can bill at the cached rate.
+        turn = (
+            wall_clock.describe()
             + "\n\n## This turn\nSpeak in "
             + session.language
             + ".\n"
@@ -333,8 +474,9 @@ class PersonaService:
             + ", in its own script. Keep it to one or two short spoken sentences."
         )
         return Guidance(
-            prompt,
+            COLLECTIONS_PROMPT,
             terminal,
             confirmation,
-            promise_guidance.spoken_override if promise_guidance else None,
+            spoken or (promise_guidance.spoken_override if promise_guidance else None),
+            turn,
         )
