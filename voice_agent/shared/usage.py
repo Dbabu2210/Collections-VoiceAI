@@ -14,7 +14,6 @@ import csv
 import json
 import logging
 import threading
-from array import array
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -28,21 +27,19 @@ from zoneinfo import ZoneInfo
 # are local wall clock. The stored timestamps stay UTC and unambiguous.
 REPORT_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
-# Below this 16-bit peak a packet carries no usable speech. Deliberately above
-# absolute zero: an idle microphone floor is not silence in the arithmetic sense.
-SILENCE_PEAK = 400
+# Rupees per million tokens for sarvam-105b, from the published price list dated
+# August 2026: input, cached input, output. Cached input is the rate the provider
+# charges for a prefix it has already seen, at roughly a third of fresh input.
+# These are report figures only; nothing here is authoritative for billing.
+RUPEES_PER_MILLION_INPUT = 29.28
+RUPEES_PER_MILLION_CACHED_INPUT = 10.98
+RUPEES_PER_MILLION_OUTPUT = 73.2
+
+# The silence threshold and the peak measurement that applies it live in
+# shared/audio.py, with the gate that acts on them.
 
 _LOG = logging.getLogger(__name__)
 _CURRENT: ContextVar[Optional["CallUsage"]] = ContextVar("call_usage", default=None)
-
-
-def peak_amplitude(pcm: bytes) -> int:
-    """Return the largest absolute sample in one PCM packet, or zero if empty."""
-    if len(pcm) < 2:
-        return 0
-    samples = array("h")
-    samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
-    return max(max(samples), -min(samples))
 
 
 def current_usage() -> Optional["CallUsage"]:
@@ -104,6 +101,7 @@ class CallUsage:
     llm_prompt_chars: int = 0
     llm_completion_chars: int = 0
     llm_prompt_tokens: int = 0
+    llm_cached_prompt_tokens: int = 0
     llm_completion_tokens: int = 0
     llm_total_tokens: int = 0
     llm_tokens_measured: bool = False
@@ -115,6 +113,9 @@ class CallUsage:
     asr_stream_packets: int = 0
     asr_stream_audio_seconds: float = 0.0
     asr_stream_silence_seconds: float = 0.0
+    # Captured but never sent, because the gate held it back. Not billed, and the
+    # measure of what the gate is worth on this call.
+    asr_stream_withheld_seconds: float = 0.0
     asr_rest_requests: int = 0
     asr_rest_audio_seconds: float = 0.0
     asr_rest_seconds: float = 0.0
@@ -135,6 +136,35 @@ class CallUsage:
     def elapsed_seconds(self) -> float:
         """Return wall-clock seconds since admission, live or final."""
         return self.duration_seconds or (monotonic() - self._started)
+
+    @property
+    def llm_cache_hit_share(self) -> float:
+        """Return the fraction of prompt tokens the provider billed as cached."""
+        if self.llm_prompt_tokens <= 0:
+            return 0.0
+        return self.llm_cached_prompt_tokens / self.llm_prompt_tokens
+
+    @property
+    def llm_rupees(self) -> float:
+        """Return this call's chat spend at the published rates, cache applied."""
+        fresh = max(0, self.llm_prompt_tokens - self.llm_cached_prompt_tokens)
+        return (
+            fresh * RUPEES_PER_MILLION_INPUT
+            + self.llm_cached_prompt_tokens * RUPEES_PER_MILLION_CACHED_INPUT
+            + self.llm_completion_tokens * RUPEES_PER_MILLION_OUTPUT
+        ) / 1_000_000
+
+    @property
+    def llm_rupees_uncached(self) -> float:
+        """Return what the same tokens would have cost with no prefix reused.
+
+        The comparison the cache is worth is against every prompt token billed at
+        the full input rate, which is what an unstable prefix actually produces.
+        """
+        return (
+            self.llm_prompt_tokens * RUPEES_PER_MILLION_INPUT
+            + self.llm_completion_tokens * RUPEES_PER_MILLION_OUTPUT
+        ) / 1_000_000
 
     @property
     def asr_speech_seconds(self) -> float:
@@ -171,6 +201,7 @@ class CallUsage:
         prompt_tokens: Optional[int] = None,
         completion_tokens: Optional[int] = None,
         total_tokens: Optional[int] = None,
+        cached_tokens: Optional[int] = None,
         tool_round: bool = False,
     ) -> None:
         """Record one completion round, including a tool continuation round."""
@@ -186,6 +217,7 @@ class CallUsage:
             if total_tokens is not None:
                 self.llm_tokens_measured = True
                 self.llm_prompt_tokens += prompt_tokens or 0
+                self.llm_cached_prompt_tokens += cached_tokens or 0
                 self.llm_completion_tokens += completion_tokens or 0
                 self.llm_total_tokens += total_tokens
         self.record(
@@ -197,6 +229,7 @@ class CallUsage:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
+            cached_tokens=cached_tokens,
             first_delta_seconds=round(first_delta_seconds, 3) if first_delta_seconds else None,
             tool_round=tool_round or None,
         )
@@ -208,6 +241,11 @@ class CallUsage:
             self.asr_stream_audio_seconds += seconds
             if silent:
                 self.asr_stream_silence_seconds += seconds
+
+    def asr_withheld(self, seconds: float) -> None:
+        """Aggregate capture the silence gate kept off the metered stream."""
+        with self._lock:
+            self.asr_stream_withheld_seconds += seconds
 
     def asr_socket(self, model: str, seconds: float) -> None:
         """Record one realtime recognition socket and how long it stayed open."""
@@ -308,9 +346,14 @@ class CallUsage:
             "llm_requests": self.llm_requests,
             "llm_tool_rounds": self.llm_tool_rounds,
             "llm_prompt_tokens": self.llm_prompt_tokens,
+            "llm_cached_prompt_tokens": self.llm_cached_prompt_tokens,
+            "llm_cache_hit_pct": round(self.llm_cache_hit_share * 100, 1),
             "llm_completion_tokens": self.llm_completion_tokens,
             "llm_total_tokens": self.llm_total_tokens,
             "llm_tokens_source": "provider" if self.llm_tokens_measured else "not_reported",
+            "llm_rupees": round(self.llm_rupees, 4),
+            "llm_rupees_without_cache": round(self.llm_rupees_uncached, 4),
+            "llm_rupees_saved_by_cache": round(self.llm_rupees_uncached - self.llm_rupees, 4),
             "llm_prompt_chars": self.llm_prompt_chars,
             "llm_completion_chars": self.llm_completion_chars,
             "llm_seconds": round(self.llm_seconds, 2),
@@ -319,6 +362,7 @@ class CallUsage:
             "asr_stream_speech_seconds": round(self.asr_speech_seconds, 2),
             "asr_stream_silence_seconds": round(self.asr_stream_silence_seconds, 2),
             "asr_stream_silence_pct": round(self.asr_silence_share * 100, 1),
+            "asr_stream_withheld_seconds": round(self.asr_stream_withheld_seconds, 2),
             "asr_stream_socket_seconds": round(self.asr_stream_socket_seconds, 2),
             "asr_rest_requests": self.asr_rest_requests,
             "asr_rest_audio_seconds": round(self.asr_rest_audio_seconds, 2),
@@ -354,7 +398,18 @@ EVENT_COLUMNS: Sequence[str] = (
 
 @contextmanager
 def track_call(call_id: str, account_id: str = "", case_id: str = "") -> Iterator[CallUsage]:
-    """Make a fresh ledger current for this task and everything it spawns."""
+    """Make a ledger current for this task and everything it spawns.
+
+    A ledger already open for this same call is adopted rather than replaced. A task
+    copies the context when it is created, so a transport whose capture pump starts
+    before the call is admitted would otherwise stream audio against no ledger at
+    all - which is exactly how a live call recorded zero ASR seconds. Opening the
+    ledger around the transport as well puts the pump inside it.
+    """
+    existing = _CURRENT.get()
+    if existing is not None and existing.call_id == call_id:
+        yield existing
+        return
     usage = CallUsage(call_id, account_id, case_id)
     token = _CURRENT.set(usage)
     try:
@@ -429,7 +484,8 @@ def render_report(records: Sequence[Dict[str, Any]]) -> str:
         return "No usage records found."
     header = (
         f"{'day':<10} {'start':<8} {'end':<8} {'secs':>7} {'turns':>5} {'llm':>4} "
-        f"{'tokens':>7} {'asr_s':>7} {'sil%':>5} {'tts_ch':>7} {'status':<10} call_id"
+        f"{'tokens':>7} {'cache%':>6} {'rupees':>7} {'asr_s':>7} {'sil%':>5} {'tts_ch':>7} "
+        f"{'status':<10} call_id"
     )
     lines = [header, "-" * len(header)]
     totals: Dict[str, float] = {}
@@ -437,7 +493,8 @@ def render_report(records: Sequence[Dict[str, Any]]) -> str:
         lines.append(
             f"{record['day']:<10} {record['start_time']:<8} {record['end_time']:<8} "
             f"{record['seconds']:>7.1f} {record['turns']:>5} {record['llm_requests']:>4} "
-            f"{record['llm_total_tokens']:>7} {record['asr_stream_audio_seconds']:>7.1f} "
+            f"{record['llm_total_tokens']:>7} {record.get('llm_cache_hit_pct', 0):>6.0f} "
+            f"{record.get('llm_rupees', 0):>7.2f} {record['asr_stream_audio_seconds']:>7.1f} "
             f"{record['asr_stream_silence_pct']:>5.0f} {record['tts_characters']:>7} "
             f"{record['status']:<10} {record['call_id'][:12]}"
         )
@@ -445,26 +502,42 @@ def render_report(records: Sequence[Dict[str, Any]]) -> str:
             "seconds",
             "turns",
             "llm_requests",
+            "llm_prompt_tokens",
+            "llm_cached_prompt_tokens",
             "llm_total_tokens",
+            "llm_rupees",
+            "llm_rupees_without_cache",
             "asr_stream_audio_seconds",
             "asr_stream_silence_seconds",
+            "asr_stream_withheld_seconds",
             "tts_characters",
             "tts_audio_seconds",
         ):
-            totals[key] = totals.get(key, 0) + record[key]
+            # Records written before a column existed simply contribute nothing.
+            totals[key] = totals.get(key, 0) + record.get(key, 0)
     silence_pct = 0.0
     if totals.get("asr_stream_audio_seconds"):
         silence_pct = (
             100 * totals["asr_stream_silence_seconds"] / totals["asr_stream_audio_seconds"]
         )
+    cache_pct = 0.0
+    if totals.get("llm_prompt_tokens"):
+        cache_pct = 100 * totals["llm_cached_prompt_tokens"] / totals["llm_prompt_tokens"]
     lines += [
         "-" * len(header),
         f"{len(records)} calls, {totals['seconds'] / 60:.1f} call minutes, "
         f"{int(totals['turns'])} turns",
         f"LLM: {int(totals['llm_requests'])} requests, "
         f"{int(totals['llm_total_tokens'])} tokens reported by the provider",
+        f"Prefix cache: {int(totals['llm_cached_prompt_tokens'])} of "
+        f"{int(totals['llm_prompt_tokens'])} prompt tokens billed as cached "
+        f"({cache_pct:.0f}%)",
+        f"Chat spend: Rs {totals['llm_rupees']:.2f}, against Rs "
+        f"{totals['llm_rupees_without_cache']:.2f} with no prefix reused "
+        f"(saved Rs {totals['llm_rupees_without_cache'] - totals['llm_rupees']:.2f})",
         f"ASR realtime: {totals['asr_stream_audio_seconds']:.0f}s streamed, "
-        f"{totals['asr_stream_silence_seconds']:.0f}s of it silence ({silence_pct:.0f}%)",
+        f"{totals['asr_stream_silence_seconds']:.0f}s of it silence ({silence_pct:.0f}%), "
+        f"{totals['asr_stream_withheld_seconds']:.0f}s withheld by the silence gate",
         f"TTS: {int(totals['tts_characters'])} characters, "
         f"{totals['tts_audio_seconds']:.0f}s of audio",
     ]
