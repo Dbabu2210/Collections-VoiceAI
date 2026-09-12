@@ -13,7 +13,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from zipfile import ZipFile
 
 from voice_agent.personas.evidence import LocalEvidenceStore
-from voice_agent.personas.models import AccountEvidence
+from voice_agent.personas.models import AccountEvidence, CustomerProfile
 
 _NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 _RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -61,13 +61,27 @@ def _rows(
                 break
 
 
+def _customer(name: str, tail: Optional[str], product: str) -> Optional[CustomerProfile]:
+    """Return the person the call is for, or None when the row does not name one.
+
+    The name is the one piece of personal data that has to survive the import: the
+    opening has to greet the customer and ask whether it is really them, and no
+    masked row can do that. Everything else the row knows about them - address,
+    employer, phone numbers, references, the full account number - stays in the file.
+
+    No honorific is set. The workbook records no gender, and guessing one from
+    "RAGHU G S" in order to say "Mr" is worse than greeting them by name alone.
+    """
+    return CustomerProfile(name=name, account_tail=tail, product=product) if name.strip() else None
+
+
 def load_axis_samples(path: Path, rows_per_sheet: int = 3) -> LocalEvidenceStore:
     """Read the first requested data rows from Cards and AL & PL into masked evidence.
 
     Account IDs identify worksheet rows rather than expose original bank IDs.
     Historical payments never set payment_status=verified. Missing DPD or numeric
-    facts remain unknown. Names, addresses, phones, and full account/card IDs are
-    not retained in the returned records.
+    facts remain unknown. The customer's name is kept, because the opening has to
+    greet them by it; addresses, phones, employers, and full account/card IDs are not.
     """
     if not 1 <= rows_per_sheet <= 10:
         raise ValueError("Choose between one and ten sample rows per sheet")
@@ -111,8 +125,13 @@ def load_axis_samples(path: Path, rows_per_sheet: int = 3) -> LocalEvidenceStore
                 # Duplicate source header names are intentionally not used for joins.
                 data = {label: cells.get(column, "") for column, label in header.items()}
                 card = name == "Cards"
-                identity = cells.get("A" if card else "C", "")
+                # The digits the customer recognizes: their card number for a card,
+                # their loan account for a loan. A card customer does not know the
+                # internal account number that used to be read back to them.
+                identity = data.get("CARD_NO", "") if card else cells.get("C", "")
                 suffix = re.search(r"(\d{4})$", identity.strip())
+                if suffix is None and card:
+                    suffix = re.search(r"(\d{4})$", cells.get("A", "").strip())
                 last_four = suffix.group(1) if suffix else None
                 account_id = ("axis-cards-row-" if card else "axis-loans-row-") + str(number)
                 dpd = _decimal(data.get("DPD" if card else "HOST_DPD", ""))
@@ -120,6 +139,15 @@ def load_axis_samples(path: Path, rows_per_sheet: int = 3) -> LocalEvidenceStore
                     account_id=account_id,
                     bank_name="Axis Bank",
                     last_four=last_four,
+                    customer=_customer(
+                        data.get("NAME" if card else "CUSTOMER_NAME", ""),
+                        last_four,
+                        # The card sheet's PRODUCT is the scheme ("VISA GOLD"), which
+                        # is not what a customer calls it; the loan sheet's is.
+                        "credit card"
+                        if card
+                        else (data.get("PRODUCT", "").strip().lower() or "loan account"),
+                    ),
                     dpd=int(dpd) if dpd is not None and dpd == int(dpd) else None,
                     outstanding_amount=_decimal(data.get("TOTAL_OUTS" if card else "TOS", "")),
                     principal_amount=_decimal(data.get("PRINCIPAL_OUTSTD" if card else "POS", "")),
@@ -129,6 +157,14 @@ def load_axis_samples(path: Path, rows_per_sheet: int = 3) -> LocalEvidenceStore
                     historical_payment_date=_date(
                         data.get("LAST_PAY_DATE" if card else "LAST_PAYMENT_DATE", ""), epoch
                     ),
+                    # The figures a customer asks for by name. A card statement has a
+                    # minimum due; a loan has an instalment. Neither sheet has both,
+                    # and the missing one stays unknown rather than being derived.
+                    minimum_due=_decimal(data.get("LASTSTMTMAD", "")) if card else None,
+                    total_overdue=_decimal(
+                        data.get("TOTAL_OVER_DUE" if card else "TOTAL_OVERDUE", "")
+                    ),
+                    emi_amount=None if card else _decimal(data.get("EMI_AMOUNT", "")),
                     source="Local allocation snapshot: "
                     + path.name
                     + ", "
