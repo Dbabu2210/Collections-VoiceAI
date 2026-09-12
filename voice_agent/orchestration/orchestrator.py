@@ -23,7 +23,7 @@ from voice_agent.shared.models import (
 )
 from voice_agent.shared.ports import CallTransport, SynthesisStream
 from voice_agent.shared.pronunciation import for_speech
-from voice_agent.shared.streaming import SentenceBuffer
+from voice_agent.shared.streaming import SentenceBuffer, segmenter
 from voice_agent.shared.usage import current_usage
 
 InputEvent = Optional[Union[CallerInput, SpeechStarted]]
@@ -47,11 +47,29 @@ class Orchestrator:
         self._personas = personas
 
     def _history(self, session: CallSession, guidance: Guidance) -> Sequence[Message]:
+        """Order the request so the reusable prefix is as long as this turn allows.
+
+        The provider bills a prefix it has already seen at a lower rate, and a prefix
+        only counts up to the first token that differs. Putting the per-turn block
+        last leaves the static prompt and the whole conversation so far identical to
+        the previous request, so the cache covers a prefix that grows with the call
+        instead of stopping at the system prompt. It is also where the per-turn
+        language directive was already going, for the unrelated reason that a model
+        loses the instruction buried in a long prompt.
+
+        Set TURN_PROMPT_POSITION=leading to fold the block back into the system
+        message exactly as before, should a trailing system message ever confuse the
+        model. That costs the cache, not correctness.
+        """
         history = session.messages[-self._settings.max_history_messages :]
         while history and history[0].role is Role.ASSISTANT:
             history = history[1:]
         prompt = session.request.system_prompt + "\n\n" + guidance.prompt
-        return [Message(Role.SYSTEM, prompt), *history]
+        if not guidance.turn:
+            return [Message(Role.SYSTEM, prompt), *history]
+        if self._settings.turn_prompt_position == "leading":
+            return [Message(Role.SYSTEM, prompt + guidance.turn), *history]
+        return [Message(Role.SYSTEM, prompt), *history, Message(Role.SYSTEM, guidance.turn)]
 
     @asynccontextmanager
     async def _synthesis(
@@ -106,7 +124,10 @@ class Orchestrator:
     async def _reply(
         self, session: CallSession, transport: CallTransport, guidance: Guidance
     ) -> None:
-        sentences = SentenceBuffer()
+        # A segment is a breath, not a sentence: see SentenceBuffer for why splitting
+        # a two-sentence reply in half is audible, and TamilSentenceBuffer for why a
+        # Tamil reply cannot be broken at the same marks an English one is.
+        sentences = segmenter(session.language, self._settings.tts_segment_min_chars)
         count = 0
         # Actions are offered only while a policy is present to gate them. Without a
         # persona service there is nothing to decide what the model may actually do.
@@ -139,8 +160,10 @@ class Orchestrator:
     async def _speak_opening(self, session: CallSession, transport: CallTransport) -> bool:
         async with asyncio.timeout(self._settings.turn_timeout_seconds):
             # The opening is known in full, so splitting it wins nothing and costs a
-            # synthesis round trip mid-greeting. Only the REST bound still applies.
-            buffer = SentenceBuffer(1500)
+            # synthesis round trip mid-greeting - which is exactly what a recorded
+            # greeting sounded like: a name, a gap, an account, a gap, a question.
+            # Only the REST bound still applies.
+            buffer = SentenceBuffer(1500, min_chars=1500)
             segments = buffer.push(session.request.opening)
             tail = buffer.flush()
             if tail:
