@@ -14,10 +14,12 @@ from tools.demo.realtime_transport import RealtimeMicrophoneTransport
 from tools.demo.transport import MicrophoneTransport
 from voice_agent.config import Settings
 from voice_agent.personas.evidence import LocalEvidenceStore
-from voice_agent.personas.prompt import OPENINGS
+from voice_agent.personas.models import AccountEvidence
+from voice_agent.personas.spoken import OPENINGS, opening_line
 from voice_agent.runtime import AgentRuntime
 from voice_agent.shared.models import CallRequest, Role
 from voice_agent.shared.ports import CallTransport
+from voice_agent.shared.usage import track_call
 from voice_agent.storage.serialization import encode_outcome
 from voice_agent.transports.vad import VadSettings
 
@@ -97,6 +99,11 @@ def load_evidence(args: argparse.Namespace) -> LocalEvidenceStore:
     return load_axis_samples(args.evidence_file, args.sample_rows)
 
 
+def selected(evidence: LocalEvidenceStore, account_id: str) -> AccountEvidence:
+    """Return the record the demo was asked for; `main` has already validated the ID."""
+    return next(record for record in evidence.records() if record.account_id == account_id)
+
+
 async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvidenceStore) -> None:
     """Run the approved microphone session; save its result locally and optionally in PostgreSQL."""
     transport: Optional[CallTransport] = None
@@ -108,49 +115,57 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
         "Never imply access to a payment gateway or an actual transfer capability."
         "Nudge the user for a payment promise, but do not pressure or threaten. ",
         language=args.language,
-        opening=OPENINGS[args.language],
+        # Built from this customer's own record: their name, the bank, the product and
+        # the last four digits, in the order TRAI expects them to be disclosed.
+        opening=opening_line(
+            selected(evidence, args.account_id), args.language, settings.agent_name
+        ),
         persona=args.persona,
         case_id=args.case_id,
     )
     try:
         runtime = AgentRuntime(settings, ephemeral=not args.durable, evidence=evidence)
-        async with runtime as manager:
-            recognizer = runtime.streaming_recognizer
-            echo_guard_seconds = args.echo_guard_ms / 1000
-            if recognizer is not None:
-                transport = await RealtimeMicrophoneTransport.open(
-                    recognizer,
-                    args.input_device,
-                    args.output_device,
-                    show_transcripts=args.show_transcripts,
-                    echo_guard_seconds=echo_guard_seconds,
+        # Opened here rather than inside the manager because the microphone transport
+        # starts streaming to Sarvam before the call is admitted, and a pump started
+        # outside the ledger records nothing into it. The manager adopts this one.
+        with track_call(request.call_id, request.account_id, request.case_id):
+            async with runtime as manager:
+                recognizer = runtime.streaming_recognizer
+                echo_guard_seconds = args.echo_guard_ms / 1000
+                if recognizer is not None:
+                    transport = await RealtimeMicrophoneTransport.open(
+                        recognizer,
+                        args.input_device,
+                        args.output_device,
+                        show_transcripts=args.show_transcripts,
+                        echo_guard_seconds=echo_guard_seconds,
+                    )
+                else:
+                    transport = await MicrophoneTransport.open(
+                        args.input_device,
+                        args.output_device,
+                        VadSettings(silence_ms=args.silence_ms),
+                        echo_guard_seconds=echo_guard_seconds,
+                    )
+                print(
+                    "Preparing the greeting; microphone is active. "
+                    + (
+                        "The microphone is ignored while the agent speaks, so wait for a pause "
+                        "before replying. Pass --echo-guard-ms 0 with a headset to interrupt it."
+                        if args.echo_guard_ms
+                        else "Speech can cancel the greeting before it plays; a headset "
+                        "is required or the agent will interrupt itself."
+                    )
+                    + " Ctrl-C ends the demo.",
+                    flush=True,
                 )
-            else:
-                transport = await MicrophoneTransport.open(
-                    args.input_device,
-                    args.output_device,
-                    VadSettings(silence_ms=args.silence_ms),
-                    echo_guard_seconds=echo_guard_seconds,
-                )
-            print(
-                "Preparing the greeting; microphone is active. "
-                + (
-                    "The microphone is ignored while the agent speaks, so wait for a pause "
-                    "before replying. Pass --echo-guard-ms 0 with a headset to interrupt it."
-                    if args.echo_guard_ms
-                    else "Speech can cancel the greeting before it plays; a headset is required "
-                    "or the agent will interrupt itself."
-                )
-                + " Ctrl-C ends the demo.",
-                flush=True,
-            )
-            try:
-                outcome = await manager.run(request, transport)
-            except asyncio.CancelledError:
-                committed = await manager.get_outcome(request.call_id)
-                if committed is None:
-                    raise
-                outcome = committed
+                try:
+                    outcome = await manager.run(request, transport)
+                except asyncio.CancelledError:
+                    committed = await manager.get_outcome(request.call_id)
+                    if committed is None:
+                        raise
+                    outcome = committed
         args.output_dir.mkdir(parents=True, exist_ok=True)
         # The case prefix groups repeated attempts on one case in a directory listing;
         # the call ID keeps each attempt's file distinct.
@@ -203,6 +218,8 @@ def main() -> None:
         for record in evidence.records():
             print(
                 record.account_id,
+                "|",
+                record.customer.name if record.customer else "name unknown",
                 "| last four:",
                 record.last_four or "unknown",
                 "| DPD:",
@@ -223,8 +240,9 @@ def main() -> None:
     if settings.output_sample_rate != 16000:
         raise SystemExit("Set OUTPUT_SAMPLE_RATE=16000 for the microphone demo")
     print(
-        "This demo opens your microphone and sends audio, transcripts, and selected masked "
-        "account evidence to Sarvam for recognition, turn assessment, replies, and speech. "
+        "This demo opens your microphone and sends audio, transcripts, and selected "
+        "account evidence - including the customer's name, so the call can greet them - "
+        "to Sarvam for recognition, turn assessment, replies, and speech. "
         "It uses API credits. Local evidence is a historical snapshot, not a live payment check."
     )
     if args.durable:
