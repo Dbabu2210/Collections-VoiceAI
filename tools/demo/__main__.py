@@ -139,6 +139,8 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         args.output_device,
                         show_transcripts=args.show_transcripts,
                         echo_guard_seconds=echo_guard_seconds,
+                        barge_in_on_partial=settings.barge_in_on_partial,
+                        barge_in_min_partial_chars=settings.barge_in_min_partial_chars,
                     )
                 else:
                     transport = await MicrophoneTransport.open(
@@ -150,11 +152,15 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                 print(
                     "Preparing the greeting; microphone is active. "
                     + (
-                        "The microphone is ignored while the agent speaks, so wait for a pause "
-                        "before replying. Pass --echo-guard-ms 0 with a headset to interrupt it."
+                        "The microphone is ignored while the agent speaks, so wait for a "
+                        "pause before replying. For barge-in during agent speech, route "
+                        "capture and playback through an echo-cancelled device and pass "
+                        "--echo-guard-ms 0 (see docs/echo-cancellation.md)."
                         if args.echo_guard_ms
-                        else "Speech can cancel the greeting before it plays; a headset "
-                        "is required or the agent will interrupt itself."
+                        else "Barge-in is live: your speech cancels the agent on the first "
+                        "recognised word. The input MUST be echo-cancelled - route both the "
+                        "microphone and the speaker through module-echo-cancel (see "
+                        "docs/echo-cancellation.md) - or the agent will interrupt itself."
                     )
                     + " Ctrl-C ends the demo.",
                     flush=True,

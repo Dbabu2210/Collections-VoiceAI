@@ -26,12 +26,16 @@ class RealtimeMicrophoneTransport:
         recognizer: StreamingSpeechRecognizer,
         show_transcripts: bool = False,
         echo_guard_seconds: float = 0.0,
+        barge_in_on_partial: bool = True,
+        barge_in_min_partial_chars: int = 2,
     ) -> None:
         """Accept one owned device, the per-call channel factory, and display choice."""
         self._device = device
         self._recognizer = recognizer
         self._show_transcripts = show_transcripts
         self._echo_guard_seconds = echo_guard_seconds
+        self._barge_in_on_partial = barge_in_on_partial
+        self._barge_in_min_partial_chars = barge_in_min_partial_chars
         self._events: asyncio.Queue[Optional[Union[CallerInput, SpeechStarted, Exception]]] = (
             asyncio.Queue(maxsize=8)
         )
@@ -47,11 +51,20 @@ class RealtimeMicrophoneTransport:
         output_device: Optional[int] = None,
         show_transcripts: bool = False,
         echo_guard_seconds: float = 0.0,
+        barge_in_on_partial: bool = True,
+        barge_in_min_partial_chars: int = 2,
     ) -> "RealtimeMicrophoneTransport":
         """Connect the recognition socket, then start hardware after the CLI's consent."""
         device = PyAudioDevice(input_device, output_device)
         device.start()
-        transport = cls(device, recognizer, show_transcripts, echo_guard_seconds)
+        transport = cls(
+            device,
+            recognizer,
+            show_transcripts,
+            echo_guard_seconds,
+            barge_in_on_partial,
+            barge_in_min_partial_chars,
+        )
         transport._closer = asyncio.create_task(transport._session())
         waiter = asyncio.ensure_future(transport._ready.wait())
         try:
@@ -105,25 +118,51 @@ class RealtimeMicrophoneTransport:
             await stream.feed(packet)
 
     async def _receive(self, stream: TranscriptionStream) -> None:
-        """Display recognition as it arrives; only completed turns reach the queue."""
+        """Display recognition as it arrives; forward turns and the barge-in signal.
+
+        With barge_in_on_partial the raw VAD onset is shown but not forwarded: a
+        SpeechStarted is queued instead on the first partial of an utterance that carries
+        real words, once per onset. Residual echo trips the onset but rarely transcribes
+        into words, so waiting for words keeps the agent from interrupting itself on an
+        open speaker. The queued SpeechStarted is what Orchestrator.run cancels the reply
+        on, so nothing in the orchestrator changes.
+        """
+        barge_in_armed = True
         async for event in stream.events():
             if isinstance(event, PartialTranscript):
                 if self._show_transcripts:
                     # Overwrite in place: partials are revisions of the same utterance.
                     print("\r  … " + event.text[:100].ljust(100), end="", flush=True)
+                if (
+                    self._barge_in_on_partial
+                    and barge_in_armed
+                    and len(event.text.strip()) >= self._barge_in_min_partial_chars
+                ):
+                    barge_in_armed = False
+                    await self._events.put(SpeechStarted())
                 continue
-            if self._show_transcripts:
-                if isinstance(event, SpeechStarted):
+            if isinstance(event, SpeechStarted):
+                if self._show_transcripts:
                     print("\r  [speech started]".ljust(104), flush=True)
-                elif isinstance(event, CallerInput):
-                    detected = event.transcript.language if event.transcript else None
-                    print(
-                        "\rCaller"
-                        + (" (" + detected + ")" if detected else "")
-                        + ": "
-                        + (event.text or ""),
-                        flush=True,
-                    )
+                if self._barge_in_on_partial:
+                    # Wait for the first word instead of the raw energy onset.
+                    continue
+                await self._events.put(event)
+                continue
+            # A completed utterance. Re-arm only on a final chunk: a continued chunk is
+            # still the same onset, and re-arming mid-utterance would let a later partial
+            # cancel the fresh reply this chunk just started.
+            if self._show_transcripts:
+                detected = event.transcript.language if event.transcript else None
+                print(
+                    "\rCaller"
+                    + (" (" + detected + ")" if detected else "")
+                    + ": "
+                    + (event.text or ""),
+                    flush=True,
+                )
+            if not event.continues:
+                barge_in_armed = True
             await self._events.put(event)
 
     @property

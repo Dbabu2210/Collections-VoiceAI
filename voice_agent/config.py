@@ -55,6 +55,16 @@ class Settings:
     # Capture kept from just before speech was detected and sent when the gate opens,
     # so the first syllable of a turn is not cut off the transcript.
     asr_gate_pre_roll_ms: int = 320
+    # Barge-in during agent speech triggers on the first partial transcript that carries
+    # real words, not on the raw VAD energy onset. Residual echo survives even OS-level
+    # cancellation and can trip the recognizer's onset, so waiting for transcribed words
+    # keeps the agent from interrupting itself on an open speaker. False restores the
+    # onset trigger, which needs a headset. Realtime ASR path only; the REST path keeps
+    # Silero's own onset, which is already energy- and duration-gated.
+    barge_in_on_partial: bool = True
+    # A partial shorter than this many non-space characters is treated as noise and does
+    # not trigger barge-in. Raise it if residual echo produces short spurious partials.
+    barge_in_min_partial_chars: int = 2
     tts_codec: str = "wav"
     # bulbul:v3 accepts pace 0.5-2.0 and temperature 0-1; it has no pitch/loudness.
     # Sarvam's production guidance for support calls is a pace of 0.9-0.95, and a
@@ -110,6 +120,8 @@ class Settings:
                 raise ValueError("Worker limits and deadlines must be positive")
         if min(self.asr_gate_hangover_ms, self.asr_gate_pre_roll_ms) < 0:
             raise ValueError("Silence gate windows cannot be negative")
+        if self.barge_in_min_partial_chars < 0:
+            raise ValueError("The barge-in partial threshold cannot be negative")
         if 0 < self.asr_gate_hangover_ms <= self.asr_silence_ms:
             raise ValueError(
                 "The silence gate must keep streaming for longer than the recognizer "
@@ -158,6 +170,9 @@ class Settings:
             asr_silence_ms=int(os.getenv("ASR_SILENCE_MS", "300")),
             asr_gate_hangover_ms=int(os.getenv("ASR_GATE_HANGOVER_MS", "800")),
             asr_gate_pre_roll_ms=int(os.getenv("ASR_GATE_PRE_ROLL_MS", "320")),
+            barge_in_on_partial=os.getenv("BARGE_IN_ON_PARTIAL", "true").strip().lower()
+            in ("1", "true", "yes"),
+            barge_in_min_partial_chars=int(os.getenv("BARGE_IN_MIN_PARTIAL_CHARS", "2")),
             tts_codec=os.getenv("SARVAM_TTS_CODEC", "wav"),
             tts_pace=float(os.getenv("TTS_PACE", "0.95")),
             tts_temperature=float(os.getenv("TTS_TEMPERATURE", "0.45")),
