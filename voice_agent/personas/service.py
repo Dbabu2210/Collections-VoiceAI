@@ -1,9 +1,9 @@
-"""Deterministic state gates choose what may happen; one prompt says how to say it.
+"""Deterministic state gates choose what may happen; the prompt says how to say it.
 
-Scenario wording lives in `prompt.COLLECTIONS_PROMPT`. This module keeps only the
-decisions that must not depend on model output: the crisis latch, the verification
-and dispute pauses, senior-customer limits, terminal turns, the promise policy, and
-the per-turn audit trail.
+Scenario wording lives in `prompts_new`, one prompt per reply language. This module
+keeps only the decisions that must not depend on model output: the crisis latch, the
+verification and dispute pauses, senior-customer limits, terminal turns, the promise
+policy, and the per-turn audit trail.
 """
 
 import json
@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from voice_agent.personas.actions import ActionGate
 from voice_agent.personas.amounts import breakdown, owed_instruction
-from voice_agent.personas.assessment import TurnAnalyzer
+from voice_agent.personas.assessment import TurnAnalyzer, presence_only
 from voice_agent.personas.evidence import EvidenceStore
 from voice_agent.personas.models import (
     DecisionAudit,
@@ -22,9 +22,14 @@ from voice_agent.personas.models import (
     Topic,
 )
 from voice_agent.personas.promises import PromisePolicy
-from voice_agent.personas.prompt import COLLECTIONS_PROMPT
-from voice_agent.personas.scheduling import clock, next_working_day, spoken_date
-from voice_agent.personas.spoken import WRONG_NUMBER_CLOSE
+from voice_agent.personas.prompts_new import collections_prompt
+from voice_agent.personas.scheduling import clock, day_with_words, next_working_day
+from voice_agent.personas.spoken import (
+    AGENT_NAME,
+    PROMISE_NOTED_CLOSE,
+    WRONG_NUMBER_CLOSE,
+    is_check_in,
+)
 from voice_agent.shared.language import language_name, select_language
 from voice_agent.shared.models import CallSession, Role
 from voice_agent.shared.numbers import balance_phrase, overdue_phrase, spoken_rupees
@@ -51,6 +56,10 @@ def last_question(session: CallSession) -> str:
     """
     for message in reversed(session.messages):
         if message.role is Role.ASSISTANT:
+            if is_check_in(message.content):
+                # "Are you still on the call?" is not the question they still owe an
+                # answer to; the one asked before the silence is.
+                continue
             asked = _QUESTION.findall(message.content)
             return asked[-1].strip() if asked else ""
     return ""
@@ -66,7 +75,7 @@ def close_with_a_callback(today: date) -> str:
     return (
         "Stop asking. Apologize once, briefly, for taking their time, say that a "
         "colleague will call them back on "
-        + spoken_date(next_working_day(today))
+        + day_with_words(next_working_day(today))
         + " during working hours, thank them, and end. Do not ask another question, do "
         "not offer further help, do not mention the balance, and never say you are "
         "transferring the call or that they should stay on the line."
@@ -77,11 +86,16 @@ class PersonaService:
     """Apply handling gates to one call and return a constrained reply plan."""
 
     def __init__(
-        self, analyzer: TurnAnalyzer, evidence: EvidenceStore, minimum_promise_dpd: int = 1
+        self,
+        analyzer: TurnAnalyzer,
+        evidence: EvidenceStore,
+        minimum_promise_dpd: int = 1,
+        agent_name: str = AGENT_NAME,
     ) -> None:
-        """Accept a semantic analyzer and an evidence source; validate the DPD threshold."""
+        """Accept an analyzer, evidence, and the agent's name; validate the DPD threshold."""
         self._analyzer = analyzer
         self._evidence = evidence
+        self._agent_name = agent_name
         if minimum_promise_dpd < 1:
             raise ValueError("Promise-to-pay eligibility requires a positive DPD threshold")
         self._promises = PromisePolicy(minimum_promise_dpd)
@@ -100,6 +114,28 @@ class PersonaService:
         # instant, so the prompt and the promise policy cannot disagree about "today".
         wall_clock = clock()
         today = wall_clock.today
+        state = session.conversation
+        # Only said they are there, in answer to a check-in.
+        present = False
+        if state.presence_check:
+            state.presence_check = False
+            latest = session.messages[-1] if session.messages else None
+            present = (
+                latest is not None
+                and latest.role is Role.USER
+                and presence_only(latest.content)
+            )
+            asked = last_question(session) if present else ""
+            if asked:
+                # "ஆமா, இருக்கேன்" answers "are you still on the call?", not the question
+                # before it. Read by the analyzer, a bare "ஆமா" after a pending read-back
+                # would record a promise nobody made, so the question is put again,
+                # word for word, and nothing else about the call moves on this turn.
+                return Guidance(
+                    collections_prompt(session.language),
+                    spoken_override=("சரி. " if session.language == "ta-IN" else "Okay. ")
+                    + asked,
+                )
         assessment = await self._analyzer.analyze(
             session.messages[-8:], today, session.conversation.promise_read_back
         )
@@ -113,7 +149,6 @@ class PersonaService:
         if assessment.requested_language is not None and not session.language_pinned:
             select_language(session, assessment.requested_language, pin=True)
         topics = set(assessment.topics)
-        state = session.conversation
         # Handling is derived per turn; it never carries over from the previous one.
         handling = session.request.persona
         instructions: List[str] = []
@@ -238,7 +273,7 @@ class PersonaService:
                     instructions.append(
                         "They have asked to defer twice. Do not repeat the overdue figure "
                         "or ask a third time. Arrange a callback instead: propose "
-                        + spoken_date(next_working_day(today))
+                        + day_with_words(next_working_day(today))
                         + " or another working day they prefer, ask what time of day suits "
                         "them, then close. Never offer a Saturday or a Sunday. This is the "
                         "only time you may ask them for a callback time."
@@ -274,6 +309,25 @@ class PersonaService:
             state.disposition = "settlement_review_required"
         elif Topic.CONTRADICTION in topics:
             handling = "careful_verifier"
+
+        if (
+            not terminal
+            and state.confirmed_promise is not None
+            and topics <= {Topic.GENERAL}
+            and not assessment.proposed_amount
+            and not assessment.proposed_date
+        ):
+            # The promise is recorded and this turn raises nothing new - "Okay, thank
+            # you" after they talked over the close. Nothing is left to ask, so the call
+            # ends on the fixed close rather than the model offering more help.
+            terminal = True
+            spoken = PROMISE_NOTED_CLOSE.get(session.language)
+        if present:
+            instructions.append(
+                "Your last line only checked they were still on the call, and they said "
+                "they are. Carry on from where the call was, without repeating anything "
+                "already said."
+            )
 
         # Only when nothing else was said. A customer who adds "and what is two plus
         # two" to a real question about their account gets the real question answered;
@@ -362,7 +416,7 @@ class PersonaService:
                 quoted_the_money = True
                 instructions.append(
                     owed_instruction(balance, session.language)
-                    + " Then ask what part of it they could manage."
+                    + " Then ask how much of it they could pay."
                 )
             if quoted_the_money and balance.minimum_due is not None:
                 instructions.append(
@@ -391,14 +445,15 @@ class PersonaService:
                 instructions.append(promise_guidance.prompt)
                 confirmation = promise_guidance.requests_promise_confirmation
                 if promise_guidance.terminal:
-                    # Only the ladder's last step ends the call, and it ends it by
-                    # committing to a callback. A live call hung up in the middle of
-                    # asking for a date, because the ask count had reached its limit
-                    # on an earlier turn and this test was the count rather than the
-                    # instruction actually given: the customer heard a question and
-                    # then the line go dead.
+                    # Two steps end the call: a confirmed promise, which keeps its own
+                    # disposition, and the ladder's last step, which commits to a
+                    # callback. A live call hung up in the middle of asking for a date,
+                    # because the ask count had reached its limit on an earlier turn and
+                    # this test was the count rather than the instruction actually
+                    # given: the customer heard a question and then the line go dead.
                     terminal = True
-                    state.disposition = "callback_requested"
+                    if state.disposition != "promise_to_pay_confirmed":
+                        state.disposition = "callback_requested"
 
         # Last, so a turn that only became terminal in the promise ladder still says
         # so. The model is told to end the call on the same turn it is told to close.
@@ -417,6 +472,12 @@ class PersonaService:
         )
         # Raw evidence strings are quoted as data, never mixed into the instruction hierarchy.
         facts: Dict[str, Any] = {
+            # Who is calling and for whom, which the opening already said out loud. The
+            # model never sees the opening - it is the first assistant message, and the
+            # request history may not start with one - so without these it cannot
+            # answer "who is this?" or "which bank is this?".
+            "agent_name": self._agent_name,
+            "bank_name": evidence.bank_name,
             "source": evidence.source,
             "payment_status": evidence.payment_status.value,
         }
@@ -434,6 +495,10 @@ class PersonaService:
                 # Only once identity handling has not paused the call: a name is the
                 # one detail that must never reach somebody who said it is not theirs.
                 facts["customer_name"] = evidence.customer.spoken_name
+                if evidence.customer.product:
+                    # Said in the opening as well, but still a fact about the account
+                    # holder, so it is withheld alongside the name.
+                    facts["product"] = evidence.customer.product
             if balance is not None:
                 # Quoted as strings from one computation, so the prompt cannot carry
                 # both 26524.40 and the float repr 26524.400000000001 of the same money.
@@ -474,9 +539,15 @@ class PersonaService:
             + ", in its own script. Keep it to one or two short spoken sentences."
         )
         return Guidance(
-            COLLECTIONS_PROMPT,
+            # The prompt for the language this reply is in, chosen after every language
+            # decision above. It stays byte-identical while the language holds, so the
+            # cached prefix only breaks on the turn the caller actually switches.
+            collections_prompt(session.language),
             terminal,
             confirmation,
             spoken or (promise_guidance.spoken_override if promise_guidance else None),
             turn,
+            # The line after the note belongs to the promise's own words, never to a
+            # line this turn chose instead of them.
+            then_note=promise_guidance.then_note if promise_guidance and not spoken else None,
         )

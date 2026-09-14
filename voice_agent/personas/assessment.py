@@ -5,13 +5,14 @@ import re
 from contextlib import aclosing
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Dict, Optional, Protocol, Sequence
+from typing import Dict, Optional, Protocol, Sequence, Tuple
 
 from pydantic import ValidationError
 
 from voice_agent.personas.models import Assessment, Topic
 from voice_agent.shared.language import requested_language
 from voice_agent.shared.models import Message, Role
+from voice_agent.shared.numbers import in_words
 from voice_agent.shared.ports import LanguageModel
 
 _PATTERNS: Dict[Topic, str] = {
@@ -115,6 +116,32 @@ _TAMIL_CONFIRM = ("சரி", "ஆம்", "ஆமா", "ஓகே", "உறு
 _TAMIL_DECLINE = ("இல்லை", "முடியாது", "வேண்டாம்", "அதிகம்", "மாற்ற")
 # ASR returns spoken numbers as digits, so digit forms are the reliable path.
 _AMOUNT = re.compile(r"(?:(?:rs\.?|inr|₹|ரூபாய்|ரூ\.?)\s*)?(\d[\d,]*)\s*(k|thousand|ஆயிரம்)?", re.I)
+# A figure said while checking the balance is the customer reading back what they
+# heard, not offering it. A live call asked "amount outstanding ₹2,27,000 இருக்கா?"
+# twice and was told what paying 2,27,000 would leave, then asked for a date. Only a
+# figure with no word for paying beside it is read that way: "நான் ₹77,000 தான் கட்ட
+# முடியும்" is still an offer.
+_BALANCE_CHECK = re.compile(
+    r"\b(?:balance|outstanding|owe|owing|total)\b|பாக்கி|நிலுவை|மொத்தம்|இருக்கா", re.I
+)
+_PAYS = re.compile(r"\bpa(?:y|ying|id)\b|pay\s*பண்|payment\s*பண்|கட்ட|செலுத்த", re.I)
+# The part of a refusal that objects to the money rather than the date: "too much",
+# "10,000 அதிகம்". Only these drop the amount along with a rejected read-back.
+_MONEY_OBJECTION = re.compile(
+    r"\b(?:amount|rupees?|too much|less)\b|ரூபா|தொகை|அதிகம்|கம்மி", re.I
+)
+# A turn that answers nothing. "yes" and "ஆமா" are answers, so they are not here.
+_FILLERS = frozenset({"okay", "ok", "so", "hmm", "um", "uh", "சரி", "ஓகே", "ம்", "ம்ம்"})
+# What a caller says to "are you still on the call?" and nothing more: they are there.
+_PRESENCE = _FILLERS | frozenset(
+    {
+        "ஆமா", "ஆம்", "ஆமாம்", "ஆ", "இருக்கேன்", "இருக்கேங்க", "ஹலோ", "சொல்லுங்க",
+        "கேக்குது", "கேட்குது", "சார்", "சாரி", "call-ல", "லைன்ல", "line-ல",
+        "hello", "hallo", "yes", "yeah", "yep", "haan", "ha", "sir", "sorry",
+        "i", "i'm", "im", "am", "here", "still", "there", "on", "the", "call", "line",
+        "can", "hear", "you",
+    }
+)  # fmt: skip
 _RELATIVE_DAYS = {
     "today": 0,
     "இன்று": 0,
@@ -143,6 +170,24 @@ _MONTH_END = re.compile(
     re.I,
 )
 _IN_WEEKS = re.compile(r"\b(?:in\s+)?(\d{1,2})?\s*weeks?\b|(\d{1,2})?\s*வாரம", re.I)
+# English number words in a span, as digits before the span patterns run. "give me
+# another three four days" was said on a live call and matched nothing, so the agent
+# closed the call instead of reading back four days. Only a word right before day or
+# week is touched, and only in the date's own copy of the text, so an amount such as
+# "ten thousand" is never read as anything else.
+_SPAN_WORDS = {
+    word: number
+    for number in range(1, 31)
+    for word in (in_words(number), in_words(number).replace("-", " "))
+}
+_SPAN_WORDS["a"] = 1
+_SPAN_WORD = "|".join(sorted(map(re.escape, _SPAN_WORDS), key=len, reverse=True))
+_SPAN_NUMBER = re.compile(
+    r"\b(" + _SPAN_WORD + r")\b"
+    r"(?=(?:\s*(?:-|to|or)?\s*(?:\d{1,2}|" + _SPAN_WORD + r")\b)?"
+    r"\s+(?:more\s+|extra\s+)?(?:days?|weeks?)\b)",
+    re.I,
+)
 _DAY_OF_MONTH = re.compile(r"\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)\b", re.I)
 _ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
 _DMY_DATE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
@@ -181,38 +226,55 @@ def _amount(text: str) -> Optional[Decimal]:
     return found[0] if len(found) == 1 else None
 
 
-def _proposed_date(text: str, today: date) -> Optional[date]:
-    """Resolve an explicitly stated payment date; never guess from vague wording."""
+def _span_digits(text: str) -> str:
+    """Return the text with span number words as digits: "three four days" -> "3 4 days"."""
+    return _SPAN_NUMBER.sub(
+        lambda match: str(_SPAN_WORDS[re.sub(r"\s+", " ", match.group(1).lower())]), text
+    )
+
+
+def _proposed_date(text: str, today: date) -> Tuple[Optional[date], Optional[Tuple[int, str]]]:
+    """Resolve an explicitly stated payment date, and the span it was said as, if any.
+
+    The span - (10, "day") for "10 நாள்", (1, "week") for "1 week" - comes back with
+    the date so the read-back can say both. A live call read back only the date,
+    "September twenty-fourth", and the customer said they had never named it.
+    """
     iso = _ISO_DATE.search(text)
     if iso:
         try:
-            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))), None
         except ValueError:
-            return None
+            return None, None
     dmy = _DMY_DATE.search(text)
-    if dmy:
+    # "3-4 days" is a span of days, not the third of April.
+    if dmy and not re.match(r"\s*(?:days?|weeks?|நாள|வாரம)", text[dmy.end() :], re.I):
         year = int(dmy.group(3) or today.year)
         try:
-            return date(year + 2000 if year < 100 else year, int(dmy.group(2)), int(dmy.group(1)))
+            day_month = (int(dmy.group(2)), int(dmy.group(1)))
+            return date(year + 2000 if year < 100 else year, *day_month), None
         except ValueError:
-            return None
+            return None, None
+    spans = _span_digits(text)
     # Before the single-word map: "10 நாளைக்குள்ள" is ten days away, not tomorrow.
-    days = _IN_DAYS.search(text)
+    days = _IN_DAYS.search(spans)
     if days:
-        return today + timedelta(days=int(next(value for value in days.groups() if value)))
+        count = int(next(value for value in days.groups() if value))
+        return today + timedelta(days=count), (count, "day") if count else None
     if _MONTH_END.search(text):
         # The last day of this month, computed rather than assumed to be a thirty-first.
         first_of_next = date(today.year + today.month // 12, today.month % 12 + 1, 1)
-        return first_of_next - timedelta(days=1)
+        return first_of_next - timedelta(days=1), None
     lowered = text.lower()
     for phrase, offset in sorted(_RELATIVE_DAYS.items(), key=lambda item: -len(item[0])):
         if phrase in lowered:
-            return today + timedelta(days=offset)
+            return today + timedelta(days=offset), None
     if re.search(r"\bnext week\b|அடுத்த வாரம", text, re.I):
-        return today + timedelta(days=7)
-    weeks = _IN_WEEKS.search(text)
+        return today + timedelta(days=7), (1, "week")
+    weeks = _IN_WEEKS.search(spans)
     if weeks and any(weeks.groups()):
-        return today + timedelta(weeks=int(next(v for v in weeks.groups() if v)))
+        count = int(next(v for v in weeks.groups() if v))
+        return today + timedelta(weeks=count), (count, "week") if count else None
     day = _DAY_OF_MONTH.search(text)
     if day:
         number = int(day.group(1))
@@ -221,11 +283,22 @@ def _proposed_date(text: str, today: date) -> Optional[date]:
             if number < today.day:
                 month, year = (month % 12) + 1, year + (1 if month == 12 else 0)
             try:
-                return date(year, month, number)
+                return date(year, month, number), None
             except ValueError:
-                return None
-    return None
+                return None, None
+    return None, None
 
+
+def _filler_only(text: str) -> bool:
+    """Return whether the turn is nothing but a filler: "Okay", "So", "சரி"."""
+    words = [word.strip(".,!?…'\"").lower() for word in text.split()]
+    return bool(words) and all(word in _FILLERS for word in words)
+
+
+def presence_only(text: str) -> bool:
+    """Return whether the turn only says the caller is there: "ஆமா, இருக்கேன்", "yes"."""
+    words = [word.strip(".,!?…'\"").lower() for word in text.split()]
+    return bool(words) and all(word in _PRESENCE for word in words)
 
 def local_signals(
     text: str, today: Optional[date] = None, awaiting_readback: bool = False
@@ -349,8 +422,16 @@ def local_signals(
         and not declines
         and (bool(_CONFIRM.search(text)) or any(term in text for term in _TAMIL_CONFIRM))
     )
-    amount = _amount(text)
-    due = _proposed_date(text, today) if today is not None else None
+    amount = stated = _amount(text)
+    # After the topics, which are what say whether this turn is about the balance.
+    if (
+        amount is not None
+        and (Topic.BALANCE_QUERY in topics or _BALANCE_CHECK.search(text))
+        and not _PAYS.search(text)
+    ):
+        amount = None
+        topics.append(Topic.BALANCE_QUERY)
+    due, span = _proposed_date(text, today) if today is not None else (None, None)
     if amount is not None or due is not None:
         topics.append(Topic.PROMISE_TO_PAY)
     return Assessment(
@@ -362,6 +443,13 @@ def local_signals(
         proposed_date=due,
         confirms_proposal=confirms,
         declines_proposal=awaiting_readback and declines,
+        # A figure or a money word in the refusal is what says the amount was refused too.
+        declines_amount=awaiting_readback
+        and declines
+        and (stated is not None or bool(_MONEY_OBJECTION.search(text))),
+        date_span_count=span[0] if span else None,
+        date_span_unit=span[1] if span else None,
+        filler_only=_filler_only(text),
     )
 
 
@@ -413,6 +501,8 @@ class ModelTurnAnalyzer:
             "explicit request to stop this call. requested_language is a BCP-47 code only for an "
             "explicit request to change language; otherwise null. "
             "For a payment promise extract only the amount and date the customer actually stated. "
+            "A figure they quote while asking about or checking their balance is not a proposed "
+            "amount. "
             "confirms_proposal is true only when they explicitly affirm the immediately preceding "
             "assistant read-back of BOTH amount and date. Never interpret a generic acknowledgement "
             "or yes to a different question as confirmation. declines_proposal is true for an explicit "
@@ -446,4 +536,11 @@ class ModelTurnAnalyzer:
         result.wants_to_end = result.wants_to_end or local.wants_to_end
         result.customer_age = result.customer_age or local.customer_age
         result.requested_language = local.requested_language or result.requested_language
+        result.filler_only = local.filler_only
+        result.declines_amount = result.declines_amount or local.declines_amount
+        # A span belongs to the date it was parsed with; next to a different model date it
+        # would read back as "in four days, by" a day four days never reaches.
+        same_date = result.proposed_date == local.proposed_date
+        result.date_span_count = local.date_span_count if same_date else None
+        result.date_span_unit = local.date_span_unit if same_date else None
         return result

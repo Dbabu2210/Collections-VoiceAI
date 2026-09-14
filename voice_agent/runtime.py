@@ -114,7 +114,10 @@ class AgentRuntime:
             else LocalTurnAnalyzer()
         )
         personas = PersonaService(
-            analyzer, self._evidence, minimum_promise_dpd=settings.minimum_promise_dpd
+            analyzer,
+            self._evidence,
+            minimum_promise_dpd=settings.minimum_promise_dpd,
+            agent_name=settings.agent_name,
         )
         return AgentManager(
             sessions, outcomes, Orchestrator(providers, settings, personas), settings

@@ -169,6 +169,15 @@ class CallTransport(Protocol):
         """Immediately clear queued playback; old output must not resume afterward."""
         ...
 
+    async def set_thinking(self, active: bool) -> bool:
+        """Start or stop the sound of the agent working - typing - under any pause.
+
+        Never heard over the agent's own speech, and stopped by `interrupt`. Returns
+        whether a sound is actually playing, so a caller can skip a pause that would
+        otherwise be silence; a transport with no such sound returns False.
+        """
+        ...
+
     async def close(self) -> None:
         """Release session transport resources; safe to repeat."""
         ...

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -71,7 +71,15 @@ class Assessment(BaseModel):
     proposed_date: Optional[date] = None
     confirms_proposal: bool = False
     declines_proposal: bool = False
+    # Set with declines_proposal when the objection is to the amount, not only the date.
+    declines_amount: bool = False
     needs_clarification: bool = False
+    # A date said as a span - "1 week", "10 நாள்" - so the read-back can name the span
+    # next to the date it resolves to, instead of a date the customer never said.
+    date_span_count: Optional[int] = Field(default=None, ge=1, le=365)
+    date_span_unit: Optional[Literal["day", "week"]] = None
+    # "Okay" or "So" on its own: not an answer to anything, so it spends no ask.
+    filler_only: bool = False
 
 
 class CustomerProfile(BaseModel):
@@ -241,6 +249,11 @@ class ConversationState:
     # four times in the same words - "இப்போதைக்கு எவ்வளவு கட்ட முடியும்?" - because
     # nothing counted the asking. Each step of this changes what the next turn does.
     payment_asks: int = 0
+    # Cleared once, the first time a full amount and date are read back, and never again.
+    asks_reset: bool = False
+    # Set the first time a read-back gets an answer that is neither yes nor no; that
+    # first answer spends no ask, and later ones do, so the call stays bounded.
+    readback_reminded: bool = False
     # Set by ActionGate once a handoff is recorded, so the model cannot promise a
     # specialist repeatedly and no turn claims a transfer that never happens.
     handoff_requested: bool = False
@@ -252,7 +265,12 @@ class ConversationState:
     promise_read_back: bool = False
     proposed_amount: Optional[Decimal] = None
     proposed_date: Optional[date] = None
+    # The span the proposed date was said as, e.g. (10, "day"); None for a named date.
+    proposed_span: Optional[Tuple[int, str]] = None
     confirmed_promise: Optional[PaymentPromise] = None
+    # Set when the agent has just asked whether the caller is still on the line, so a
+    # bare "ஆமா" is read as an answer to that and never as a yes to a pending read-back.
+    presence_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,9 +278,10 @@ class Guidance:
     """Policy instructions for the reply; terminal means end after speaking it.
 
     The two prompt halves are split by how often they change, because the provider
-    bills a reused prefix at a lower rate. `prompt` is identical on every turn of
-    every call and belongs at the front of the request; `turn` holds the clock, the
-    handling instructions, and the evidence, which differ each time.
+    bills a reused prefix at a lower rate. `prompt` is the static prompt for the reply
+    language - identical on every turn answered in that language, and replaced only
+    when the call changes language - and belongs at the front of the request; `turn`
+    holds the clock, the handling instructions, and the evidence, which differ each time.
     """
 
     prompt: str
@@ -270,6 +289,9 @@ class Guidance:
     requests_promise_confirmation: bool = False
     spoken_override: Optional[str] = None
     turn: str = ""
+    # Spoken after `spoken_override`, once the caller has heard a moment of the note
+    # being typed: "I'll note that down", then the typing, then this.
+    then_note: Optional[str] = None
 
     @property
     def full_prompt(self) -> str:

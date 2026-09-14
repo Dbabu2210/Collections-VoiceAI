@@ -22,6 +22,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from voice_agent.shared.numbers import spoken_date as month_and_day, spoken_time
+
 # The customer's wall clock, not the server's. Every date the agent says out loud and
 # every callback it books is resolved here.
 IST = ZoneInfo("Asia/Kolkata")
@@ -75,6 +77,27 @@ def spoken_date(day: date) -> str:
     return _WEEKDAYS[day.weekday()] + day.strftime(", %d %B %Y").replace(" 0", " ")
 
 
+def spoken_day(day: date) -> str:
+    """Return a date the way the agent should say it: 'Monday, September seventh'."""
+    return _WEEKDAYS[day.weekday()] + ", " + month_and_day(day)
+
+
+def day_with_words(day: date) -> str:
+    """Return a date in digits, for the callback argument, with the words to say it in.
+
+    The model builds the ISO date for `schedule_callback` from the digits, so they
+    stay. Given only those, a live call said "Monday 14th September" and offered a
+    window of "10.30" to "12.30", which the voice read as two decimals. The words
+    beside them are what it says instead.
+    """
+    return spoken_date(day) + " (say: " + spoken_day(day) + ")"
+
+
+def time_with_words(moment: time) -> str:
+    """Return a time in digits with the words to say it in, as `day_with_words` does."""
+    return moment.strftime("%H:%M") + " (say: " + spoken_time(moment) + ")"
+
+
 @dataclass(frozen=True)
 class CallClock:
     """One call's view of the wall clock; built once per turn, never cached globally."""
@@ -106,24 +129,29 @@ class CallClock:
         return (
             "\n\n## Right now\n"
             "The customer's local date and time (India, Asia/Kolkata) is "
-            + spoken_date(self.today)
+            + day_with_words(self.today)
             + ", "
-            + self.now.strftime("%H:%M")
+            + time_with_words(self.now.time())
             + ". Resolve every date the customer mentions - today, tomorrow, next Friday,"
             " the fifteenth - against this, and never guess a date you were not given.\n"
+            "- Dates and times are given here in digits, for the `schedule_callback`"
+            ' argument, and after "say:" in the words you speak. Never say the digits:'
+            ' the voice reads "10.30" as a decimal.\n'
             "- Calls are placed on working days only, Monday to Friday, between "
-            + BUSINESS_START.strftime("%H:%M")
+            + time_with_words(BUSINESS_START)
             + " and "
-            + BUSINESS_END.strftime("%H:%M")
+            + time_with_words(BUSINESS_END)
             + ". Saturday and Sunday are never calling days.\n"
             + (
                 "- Today is "
                 + self.weekday
                 + ", which is not a calling day. The next one is "
-                + spoken_date(following)
+                + day_with_words(following)
                 + ".\n"
                 if not self.is_working_day
-                else "- The next working day after today is " + spoken_date(following) + ".\n"
+                else "- The next working day after today is "
+                + day_with_words(following)
+                + ".\n"
             )
             + "- When the customer asks to be called back, agree the day first, then ask what"
             " time of day suits them. A callback without a time is not a callback: 'later',"
@@ -173,48 +201,48 @@ def parse_callback(value: object, now: Optional[datetime] = None) -> Tuple[Optio
     if "T" not in text and " " not in text:
         return None, (
             "Refused. "
-            + spoken_date(parsed.date())
+            + day_with_words(parsed.date())
             + " has no time of day. Ask the customer what time on that day suits them, "
             "between "
-            + BUSINESS_START.strftime("%H:%M")
+            + time_with_words(BUSINESS_START)
             + " and "
-            + BUSINESS_END.strftime("%H:%M")
+            + time_with_words(BUSINESS_END)
             + "."
         )
     when = (parsed if parsed.tzinfo else parsed.replace(tzinfo=IST)).astimezone(IST)
     alternative = earliest_slot(moment)
     hint = (
         " The earliest we could call is "
-        + spoken_date(alternative.date())
+        + day_with_words(alternative.date())
         + " at "
-        + alternative.strftime("%H:%M")
+        + time_with_words(alternative.time())
         + "."
     )
     if when <= moment:
         return None, (
             "Refused. That time has already passed; it is now "
-            + moment.strftime("%H:%M")
+            + time_with_words(moment.time())
             + " on "
-            + spoken_date(moment.date())
+            + day_with_words(moment.date())
             + ". Ask for a later day and time."
             + hint
         )
     if not is_working_day(when.date()):
         return None, (
             "Refused. That is "
-            + spoken_date(when.date())
+            + day_with_words(when.date())
             + ", and nobody calls at the weekend. Offer "
-            + spoken_date(next_working_day(when.date() - timedelta(days=1)))
+            + day_with_words(next_working_day(when.date() - timedelta(days=1)))
             + " instead and ask what time on that day suits them."
         )
     if not BUSINESS_START <= when.time() < BUSINESS_END:
         return None, (
             "Refused. "
-            + when.strftime("%H:%M")
+            + time_with_words(when.time())
             + " is outside calling hours, which are "
-            + BUSINESS_START.strftime("%H:%M")
+            + time_with_words(BUSINESS_START)
             + " to "
-            + BUSINESS_END.strftime("%H:%M")
+            + time_with_words(BUSINESS_END)
             + ". Ask which time inside that window suits them."
         )
     return when, ""

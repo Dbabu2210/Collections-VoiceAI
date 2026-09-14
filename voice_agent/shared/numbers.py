@@ -14,7 +14,7 @@ speaker would risk saying a wrong figure to a customer, which is the one thing t
 must not happen.
 """
 
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from typing import List
 
@@ -92,10 +92,12 @@ def _groups(value: int) -> List[str]:
     crore, value = divmod(value, 10_000_000)
     lakh, value = divmod(value, 100_000)
     thousand, rest = divmod(value, 1000)
+    # Plural past one - "two lakhs", "three crores" - which is how a caller says the
+    # figure. "two lakh" read flat, and the Tamil "லட்சம்" in an English figure worse.
     if crore:
-        parts.append(" ".join(_groups(crore)) + " crore")
+        parts.append(" ".join(_groups(crore)) + (" crore" if crore == 1 else " crores"))
     if lakh:
-        parts.append(_under_thousand(lakh) + " lakh")
+        parts.append(_under_thousand(lakh) + (" lakh" if lakh == 1 else " lakhs"))
     if thousand:
         parts.append(_under_thousand(thousand) + " thousand")
     if rest:
@@ -115,7 +117,7 @@ def in_words(value: int) -> str:
 def grouped_words(value: int) -> str:
     """Return the same words with a comma between each group.
 
-    A six-figure balance said in one breath - "two lakh twenty-seven thousand eight
+    A six-figure balance said in one breath - "two lakhs twenty-seven thousand eight
     hundred and seventy-seven" - is a wall of words the customer has to unpick while
     the voice carries on. The commas are pauses to the synthesizer, so the figure
     arrives in the three pieces a person would actually say it in.
@@ -188,3 +190,35 @@ def ordinal(day: int) -> str:
 def spoken_date(day: date) -> str:
     """Return a date as it is said aloud: 'September twenty-first'."""
     return _MONTHS[day.month - 1] + " " + ordinal(day.day)
+
+
+def clock_words(hour: int, minute: int) -> str:
+    """Return a clock time as it is said aloud, without the part of the day: 'ten thirty'.
+
+    "10.30" handed to the voice is read as a decimal, which is what a live call said
+    when it offered a callback window. "ten thirty" is what a person says, in an
+    English sentence and inside a Tamil one alike.
+    """
+    words = _under_hundred(hour % 12 or 12)
+    if minute:
+        words += " " + ("oh " + _ONES[minute] if minute < 10 else _under_hundred(minute))
+    return words
+
+
+def spoken_time(moment: time) -> str:
+    """Return a time of day the way it is said on a call: 'ten thirty in the morning'.
+
+    The part of the day stands in for the twenty-four-hour clock, so nobody hears
+    "nineteen hundred" or has to work out which seven was meant.
+    """
+    if moment.hour == 12 and moment.minute == 0:
+        return "twelve noon"
+    if moment.hour < 5 or moment.hour >= 21:
+        part = "at night"
+    elif moment.hour < 12:
+        part = "in the morning"
+    elif moment.hour < 17:
+        part = "in the afternoon"
+    else:
+        part = "in the evening"
+    return clock_words(moment.hour, moment.minute) + " " + part

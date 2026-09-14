@@ -185,6 +185,7 @@ _UNITS = frozenset(
         "lakh",
         "lakhs",
         "crore",
+        "crores",
         "thousand",
         "hundred",
         "percent",

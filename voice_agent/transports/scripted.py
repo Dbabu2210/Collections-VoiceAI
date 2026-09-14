@@ -14,6 +14,8 @@ class ScriptedTransport:
         self._wants_audio = wants_audio
         self.text: List[str] = []
         self.audio: List[Audio] = []
+        # Every request to start or stop the typing sound, in order.
+        self.thinking: List[bool] = []
         self.closed = False
 
     @property
@@ -44,3 +46,8 @@ class ScriptedTransport:
 
     async def drain(self) -> None:
         """Collected audio is never played, so there is nothing to wait for."""
+
+    async def set_thinking(self, active: bool) -> bool:
+        """Record the request; a scripted call has no sound to play, so none plays."""
+        self.thinking.append(active)
+        return False
