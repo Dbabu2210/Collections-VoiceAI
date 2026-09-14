@@ -30,10 +30,18 @@ class MicrophoneTransport:
         output_device: Optional[int] = None,
         vad_settings: VadSettings = VadSettings(),
         echo_guard_seconds: float = 0.0,
+        typing: Optional[Audio] = None,
+        typing_volume: float = 0.3,
     ) -> "MicrophoneTransport":
-        """Initialize local VAD and hardware after the CLI obtains explicit consent."""
+        """Initialize local VAD and hardware after the CLI obtains explicit consent.
+
+        `typing` is the sound played under a pause while the agent works; None plays
+        nothing there.
+        """
         vad = await VadSegmenter.create(vad_settings)
         device = PyAudioDevice(input_device, output_device)
+        if typing is not None:
+            device.load_bed(typing, typing_volume)
         device.start()
         transport = cls(device, vad, echo_guard_seconds)
         transport._capture = asyncio.create_task(transport._pump())
@@ -87,6 +95,13 @@ class MicrophoneTransport:
     async def interrupt(self) -> None:
         """Stop queued speech immediately, affecting only this call's local device."""
         self._device.interrupt()
+
+    async def set_thinking(self, active: bool) -> bool:
+        """Play the typing sound under the pause, or fade it out; report whether it plays."""
+        if not active:
+            self._device.stop_bed()
+            return False
+        return self._device.start_bed()
 
     async def close(self) -> None:
         """Cancel and drain capture before releasing hardware; safe to repeat."""

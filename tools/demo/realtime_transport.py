@@ -53,9 +53,17 @@ class RealtimeMicrophoneTransport:
         echo_guard_seconds: float = 0.0,
         barge_in_on_partial: bool = True,
         barge_in_min_partial_chars: int = 2,
+        typing: Optional[Audio] = None,
+        typing_volume: float = 0.3,
     ) -> "RealtimeMicrophoneTransport":
-        """Connect the recognition socket, then start hardware after the CLI's consent."""
+        """Connect the recognition socket, then start hardware after the CLI's consent.
+
+        `typing` is the sound played under a pause while the agent works; None plays
+        nothing there.
+        """
         device = PyAudioDevice(input_device, output_device)
+        if typing is not None:
+            device.load_bed(typing, typing_volume)
         device.start()
         transport = cls(
             device,
@@ -197,6 +205,13 @@ class RealtimeMicrophoneTransport:
     async def interrupt(self) -> None:
         """Stop queued speech immediately, affecting only this call's local device."""
         self._device.interrupt()
+
+    async def set_thinking(self, active: bool) -> bool:
+        """Play the typing sound under the pause, or fade it out; report whether it plays."""
+        if not active:
+            self._device.stop_bed()
+            return False
+        return self._device.start_bed()
 
     async def close(self) -> None:
         """Cancel the session, close the socket, then release hardware; safe to repeat."""
