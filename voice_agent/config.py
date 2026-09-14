@@ -18,11 +18,11 @@ class Settings:
     llm_model: str = "sarvam-105b-conversations"
     tts_model: str = "bulbul:v3"
     # The voice the agent is heard in. It has to match the name spoken in the
-    # greeting: a default of "aditya" here and "priya" from the environment once meant
+    # greeting: a default of "Rohan" here and "priya" from the environment once meant
     # the same agent introduced itself by one name in two different voices, depending
-    # on how Settings was built. "aditya" is a male bulbul:v3 voice and goes with
-    # AGENT_NAME "Aditya"; change the two together. Sarvam speaker names are lowercase.
-    speaker: str = "aditya"
+    # on how Settings was built. "Rohan" is a male bulbul:v3 voice and goes with
+    # AGENT_NAME "Rohan"; change the two together. Sarvam speaker names are lowercase.
+    speaker: str = "Rohan"
     # Spoken in the greeting, on behalf of the bank named in the account evidence.
     # TRAI requires the caller to identify themselves, so this is never empty. The
     # spelling lives in personas/spoken.py, which is where the greeting is written.
@@ -73,8 +73,8 @@ class Settings:
     # at 0.6 instead, for a more expressive delivery - questions especially, which came
     # out flat on a live Tamil call - at the cost of emphasis on a rupee figure
     # varying more from one reading to the next.
-    tts_pace: float = 0.95
-    tts_temperature: float = 0.6
+    tts_pace: float = 1
+    tts_temperature: float = 0.8
     # Sarvam's own voice-agent guidance: 30 is the floor and the fastest first byte,
     # and 150 keeps a barge-in from having to wait out a long server-side chunk.
     tts_min_buffer_size: int = 30
@@ -179,8 +179,8 @@ class Settings:
             asr_model=os.getenv("SARVAM_ASR_MODEL", "saaras:v3"),
             llm_model=os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations"),
             tts_model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v3"),
-            # Sarvam's speaker names are case-sensitive and lowercase; people type "Aditya".
-            speaker=os.getenv("SARVAM_SPEAKER", "aditya").strip().lower(),
+            # Sarvam's speaker names are case-sensitive and lowercase; people type "Rohan".
+            speaker=os.getenv("SARVAM_SPEAKER", "Rohan").strip().lower(),
             agent_name=os.getenv("AGENT_NAME", AGENT_NAME),
             output_sample_rate=int(os.getenv("OUTPUT_SAMPLE_RATE", "16000")),
             asr_transport=os.getenv("ASR_TRANSPORT", "realtime"),

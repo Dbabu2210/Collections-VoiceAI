@@ -26,8 +26,8 @@ from voice_agent.personas.models import AccountEvidence
 # agree on who the customer is being introduced to. Every caller of `opening_line`
 # defaults to this one spelling: three copies of the name in three modules is how a
 # call went out introducing itself as somebody else.
-# It goes with the male `aditya` voice in `Settings.speaker`: change the two together.
-AGENT_NAME = "Aditya"
+# It goes with the male `Rohan` voice in `Settings.speaker`: change the two together.
+AGENT_NAME = "Rohan"
 
 # Spoken when the record names the customer, which is the normal case for an
 # allocation file. `{name}` greets them, `{formal}` asks the identity question with
