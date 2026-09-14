@@ -1,7 +1,7 @@
 # LiveKit comparison harness
 
-Runs the **same** collections prompt (`voice_agent/personas/prompt.py`) through
-LiveKit's session loop with Sarvam STT/LLM/TTS, so the framework's turn-taking and
+Runs the **same** per-language collections prompts (`voice_agent/personas/prompts_new.py`)
+through LiveKit's session loop with Sarvam STT/LLM/TTS, so the framework's turn-taking and
 latency can be compared against the hand-rolled orchestrator in `tools/demo`.
 
 This is not a second product. `agent.py` imports the prompt, the workbook reader, and
@@ -48,7 +48,7 @@ Use a separate virtualenv: `livekit-agents` pulls a large dependency tree that t
 ```bash
 python3 -m venv livekit/.venv
 livekit/.venv/bin/python -m pip install -r livekit/requirements.txt
-livekit/.venv/bin/python -m pip install --no-deps -e .   # for voice_agent.personas.prompt
+livekit/.venv/bin/python -m pip install --no-deps -e .   # for voice_agent.personas
 cp livekit/.env.example livekit/.env                     # then fill in SARVAM_API_KEY
 ```
 
@@ -63,9 +63,10 @@ cd livekit
 .venv/bin/python agent.py dev                        # joins a LiveKit room; needs LIVEKIT_*
 ```
 
-`--language` sets only the opening line and the TTS voice language. Recognition runs
-with `language="auto"` and `mode="codemix"`, so the caller can answer in Tamil or
-English — or mix them — and the reply follows.
+`--language` sets the opening line, the TTS voice language, and the prompt the agent
+starts on. Recognition runs with `language="auto"` and `mode="codemix"`, so the caller
+can answer in Tamil or English — or mix them — and the reply follows: on a switch the
+harness moves both the voice and the instructions to that language's prompt.
 
 ## Configuration notes
 
@@ -81,6 +82,17 @@ Taken from Sarvam's LiveKit production guidance:
   (default 50) starts audio sooner.
 - For telephony instead of WebRTC: `sample_rate=8000`, `vad_min_silence_ms=500`,
   `vad_sot_threshold=0.7`, TTS `output_audio_codec="mulaw"`.
+
+Added to match `tools/demo`, not from Sarvam's guidance:
+
+- `user_away_timeout` is `IDLE_PROMPT_SECONDS` (5 s). When LiveKit marks the caller away,
+  the agent speaks the same bilingual check-ins as the main demo, then its no-answer
+  close, and shuts the session down. The follow-ups are timed by the harness, because
+  LiveKit only re-arms its away timer once the caller is listening again.
+- `BackgroundAudioPlayer` plays LiveKit's built-in keyboard typing whenever the agent is
+  thinking, tool calls included, with no delay threshold. LiveKit plays background audio
+  only into a room: in `console` mode it logs a warning and plays nothing, so the typing
+  is heard with `dev`.
 
 ## What to compare
 

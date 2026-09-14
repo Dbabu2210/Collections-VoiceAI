@@ -25,6 +25,7 @@ Running Silero alongside Sarvam's VAD double-triggers speech onset.
 """
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -36,9 +37,19 @@ from typing import AsyncIterable, Optional, Sequence
 from dotenv import load_dotenv
 
 try:
-    from livekit.agents import AgentSession, JobContext, ModelSettings, WorkerOptions, cli
+    from livekit.agents import (
+        AgentSession,
+        AudioConfig,
+        BackgroundAudioPlayer,
+        BuiltinAudioClip,
+        JobContext,
+        ModelSettings,
+        WorkerOptions,
+        cli,
+    )
     from livekit.agents.llm import ChatContext, ChatMessage, function_tool
     from livekit.agents.voice import Agent
+    from livekit.agents.voice.events import UserStateChangedEvent
     from livekit.plugins import sarvam
 except ImportError as exc:  # pragma: no cover - startup guard, not call logic
     # This directory is itself named "livekit". With the repository root on sys.path
@@ -52,12 +63,19 @@ except ImportError as exc:  # pragma: no cover - startup guard, not call logic
     ) from None
 
 from tools.demo.evidence import load_axis_samples
+from voice_agent.config import Settings
 from voice_agent.personas.actions import ActionGate
 from voice_agent.personas.amounts import breakdown
 from voice_agent.personas.models import AccountEvidence, ToolAudit, ToolCall
-from voice_agent.personas.prompt import COLLECTIONS_PROMPT
+from voice_agent.personas.prompts_new import collections_prompt
 from voice_agent.personas.scheduling import clock
-from voice_agent.personas.spoken import AGENT_NAME, OPENINGS, opening_line
+from voice_agent.personas.spoken import (
+    AGENT_NAME,
+    NO_ANSWER_CLOSE,
+    OPENINGS,
+    check_in_line,
+    opening_line,
+)
 from voice_agent.shared.language import apply_transcript_language, language_name
 from voice_agent.shared.models import CallRequest, CallSession, Transcript
 from voice_agent.shared.pronunciation import for_speech
@@ -143,28 +161,26 @@ class CollectionsAgent(Agent):
         voice = sarvam.TTS(
             model="bulbul:v3",
             target_language_code=language,
-            speaker=os.getenv("SARVAM_SPEAKER", "priya"),
+            speaker=os.getenv("SARVAM_SPEAKER", "aditya").strip().lower(),
             output_audio_codec="linear16",
             min_buffer_size=30,
             max_chunk_length=150,
-            # The same voice settings as the main stack, from Sarvam's own guidance
-            # for support calls: an unhurried pace, and a temperature low enough that
-            # a rupee figure is read the same way twice. The plugin defaults
+            # The same voice settings as the main stack: the unhurried pace from
+            # Sarvam's guidance for support calls, and a temperature of 0.6 for a more
+            # expressive delivery, questions especially. The plugin defaults
             # preprocessing to off, which leaves numbers and English words inside a
             # Tamil sentence to be sounded out rather than normalized.
             pace=0.95,
-            temperature=0.45,
+            temperature=0.6,
             enable_preprocessing=True,
         )
-        # LiveKit fixes the instructions at construction, so the clock is stamped once
-        # when the agent joins rather than refreshed per turn as `service.py` does. Over
-        # a call of a few minutes that is the same date; over a midnight boundary it is not.
+        # LiveKit keeps the instructions it is constructed with until they are replaced,
+        # so the clock is stamped when the agent joins and again on a language switch,
+        # rather than refreshed per turn as `service.py` does. Over a call of a few
+        # minutes that is the same date; over a midnight boundary it is not.
+        self._record = record
         super().__init__(
-            instructions=DEMO_CONTEXT
-            + "\n\n"
-            + COLLECTIONS_PROMPT
-            + clock().describe()
-            + evidence_block(record),
+            instructions=self._instructions(language),
             stt=sarvam.STTStreaming(
                 language="auto",
                 # codemix keeps English words in Latin script and Tamil in Tamil script.
@@ -252,13 +268,24 @@ class CollectionsAgent(Agent):
         """
         return await self._gated("create_promise_to_pay", amount=amount, date=date)
 
+    def _instructions(self, language: str) -> str:
+        """Return the instructions for one language: its prompt, the clock, the account."""
+        return (
+            DEMO_CONTEXT
+            + "\n\n"
+            + collections_prompt(language)
+            + clock().describe()
+            + evidence_block(self._record)
+        )
+
     async def on_user_turn_completed(self, turn_ctx: ChatContext, new_message: ChatMessage) -> None:
         """Follow the caller's language using the same rule as the main demo.
 
         `shared/language.py` owns the decision - an explicit request pins, a clear
         script majority switches, a mixed sentence changes nothing - so both stacks
         switch on exactly the same evidence. Here the switch also has to be pushed
-        into the TTS, which LiveKit otherwise fixes for the whole session.
+        into the TTS and the instructions, which LiveKit otherwise keeps for the whole
+        session.
         """
         before = self._session_state.language
         apply_transcript_language(
@@ -268,8 +295,11 @@ class CollectionsAgent(Agent):
         if after == before:
             return
         self._voice.update_options(target_language_code=after)
-        # The model needs telling too: the voice alone would speak English words in a
-        # Tamil voice. One line per switch, not one per turn, so it cannot pile up.
+        # The whole prompt moves with the caller, as it does in `service.py`.
+        await self.update_instructions(self._instructions(after))
+        # That replaces the instructions LiveKit keeps for the turns after this one, not
+        # the context already built for this reply, so this reply is told here. One
+        # line per switch, not one per turn, so it cannot pile up.
         turn_ctx.add_message(
             role="system",
             content="The caller is now speaking "
@@ -300,6 +330,22 @@ class CollectionsAgent(Agent):
         """Speak the fixed opening; replies then follow the caller's own language."""
         await self.session.say(self._opening)
 
+    async def check_in_until_heard(self, idle: float, limit: int) -> None:
+        """Ask a caller gone quiet whether they are still there; close if they never answer.
+
+        LiveKit marks the caller away after `user_away_timeout`, but only arms that timer
+        again once the caller is listening, so on its own an away caller would hear one
+        check-in and then silence. The follow-ups are timed here instead, and the task is
+        cancelled the moment the caller is heard. The lines are the main demo's own.
+        """
+        language = self._session_state.language
+        for attempt in range(limit):
+            await self.session.say(check_in_line(attempt, language)).wait_for_playout()
+            await asyncio.sleep(idle)
+        close = NO_ANSWER_CLOSE.get(language) or NO_ANSWER_CLOSE["en-IN"]
+        await self.session.say(close).wait_for_playout()
+        self.session.shutdown()
+
 
 def entrypoint_for(language: str, record: AccountEvidence, case_id: str = ""):
     """Return an entrypoint bound to the language, the account, and the business case."""
@@ -311,15 +357,43 @@ def entrypoint_for(language: str, record: AccountEvidence, case_id: str = ""):
             record.account_id,
             case_id or "none",
         )
+        defaults = Settings()
+        idle = float(os.getenv("IDLE_PROMPT_SECONDS", str(defaults.idle_prompt_seconds)))
+        limit = int(os.getenv("IDLE_PROMPT_LIMIT", str(defaults.idle_prompt_limit)))
         session = AgentSession(
             # Sarvam's server VAD is the only detector; a local one would double-trigger.
             vad=None,
             turn_detection="stt",
             min_endpointing_delay=0.25,
+            # The silence before the first check-in; zero never checks in.
+            user_away_timeout=idle or None,
         )
         agent = CollectionsAgent(language, record, case_id)
+        check_in: Optional[asyncio.Task[None]] = None
+
+        @session.on("user_state_changed")
+        def on_user_state(event: UserStateChangedEvent) -> None:
+            nonlocal check_in
+            if event.new_state == "away":
+                if check_in is None or check_in.done():
+                    check_in = asyncio.create_task(agent.check_in_until_heard(idle, limit))
+            elif check_in is not None:
+                check_in.cancel()
+                check_in = None
+
         try:
             await session.start(agent=agent, room=ctx.room)
+            # Keyboard typing while the agent is thinking - working out a reply or running
+            # an action - the way a person on a call is heard doing it. LiveKit plays
+            # background audio only into a room: `console` mode logs a warning and plays
+            # nothing, so this is heard with `dev` or `start`.
+            background = BackgroundAudioPlayer(
+                thinking_sound=[
+                    AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.8, probability=0.5),
+                    AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING2, volume=0.7, probability=0.5),
+                ]
+            )
+            await background.start(room=ctx.room, agent_session=session)
         finally:
             for action in agent.actions:
                 _LOG.info("Action %s %s", action.tool, "allowed" if action.allowed else "refused")
