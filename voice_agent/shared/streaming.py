@@ -111,6 +111,14 @@ _FIRST_SEGMENT_CHARS = 90
 # ended: "கட்டி" then "இருக்கீங்க" is one verb, and cutting between them on the
 # evidence available before the second word arrives is exactly the mistake to avoid.
 _LOOKAHEAD_CHARS = 24
+# How much of the next sentence must have arrived before a full stop may end a
+# segment. A reply that closes on a short question - "எது உங்களுக்கு வசதியா
+# இருக்கும்?" - otherwise sends that question alone, as its own synthesis request after
+# a drain, and a live call's questions were heard as statements that way. Held back,
+# the question reaches `flush` with the sentence in front of it and is spoken in the
+# same breath. A longer next sentence still lets the first segment close early; the
+# first-segment test clears this by nine characters.
+_SHORT_TAIL_CHARS = 60
 # What taking a weaker boundary is worth in characters of distance from the soft
 # maximum. A clause end 40 characters early beats a comma at the maximum; a comma
 # still beats running on to the hard bound and cutting between two words.
@@ -178,7 +186,14 @@ class TamilSentenceBuffer:
             for offset, found in self._candidates(text)
             if floor <= offset <= self._max_chars
         ]
-        finished = next((offset for offset, found in candidates if found == TERMINAL), None)
+        finished = next(
+            (
+                offset
+                for offset, found in candidates
+                if found == TERMINAL and offset + _SHORT_TAIL_CHARS <= len(text)
+            ),
+            None,
+        )
         if finished is not None:
             return finished
         if len(text) < self._soft_max_chars:

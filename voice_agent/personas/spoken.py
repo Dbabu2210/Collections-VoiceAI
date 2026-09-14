@@ -26,7 +26,8 @@ from voice_agent.personas.models import AccountEvidence
 # agree on who the customer is being introduced to. Every caller of `opening_line`
 # defaults to this one spelling: three copies of the name in three modules is how a
 # call went out introducing itself as somebody else.
-AGENT_NAME = "Dhanushyaa"
+# It goes with the male `aditya` voice in `Settings.speaker`: change the two together.
+AGENT_NAME = "Aditya"
 
 # Spoken when the record names the customer, which is the normal case for an
 # allocation file. `{name}` greets them, `{formal}` asks the identity question with
@@ -62,6 +63,54 @@ WRONG_NUMBER_CLOSE = {
     "ta-IN": "ஓ, அப்படியா... sorry, நான் தப்பா call பண்ணிட்டேன். உங்க நேரத்துக்கு thanks, நன்றி!",
     "en-IN": "Oh, I see... I'm sorry, that's my mistake. Thanks for your time!",
 }
+
+# Spoken when the caller has said nothing for a while and nothing is playing: a person
+# on a call asks whether the other side is still there rather than sitting in silence.
+# Both languages in one line, the call's own first, because silence says nothing about
+# which one the caller will answer in. Each check-in is worded differently, since the
+# same sentence twice is what makes a call sound automated. No name: whoever is on the
+# line may not be the customer, and a check-in is not the place to find out.
+CHECK_INS = (
+    {
+        "ta-IN": "Hello, call-ல இருக்கீங்களா நீங்க? Are you still on the call?",
+        "en-IN": "Hello, are you still on the call? call-ல இருக்கீங்களா நீங்க?",
+    },
+    {
+        "ta-IN": "Hello, நான் பேசுறது கேக்குதா? Can you hear me?",
+        "en-IN": "Hello, can you hear me? நான் பேசுறது கேக்குதா?",
+    },
+)
+
+# Said after the last check-in goes unanswered, and then the call ends.
+NO_ANSWER_CLOSE = {
+    "ta-IN": (
+        "உங்க குரல் கேக்கல, அப்புறம் திரும்ப call பண்றோம். "
+        "I can't hear you, so we'll try again later. நன்றி!"
+    ),
+    "en-IN": (
+        "I can't hear you, so we'll try again later. "
+        "உங்க குரல் கேக்கல, அப்புறம் திரும்ப call பண்றோம். Thank you!"
+    ),
+}
+
+# Said once a promise is confirmed and noted, and then the call ends. A live call that
+# had nothing fixed to say here said "note பண்ணிக்கிட்டேன்" three times, asked whether
+# the customer needed anything else, and never hung up.
+PROMISE_NOTED_CLOSE = {
+    "ta-IN": "note பண்ணிட்டேன். உங்க நேரத்துக்கு நன்றி, take care!",
+    "en-IN": "Done, I've noted it. Thanks for your time, take care!",
+}
+
+
+def check_in_line(attempt: int, language: str) -> str:
+    """Return the check-in for this attempt (from zero), in the call's language."""
+    lines = CHECK_INS[min(attempt, len(CHECK_INS) - 1)]
+    return lines.get(language) or lines["en-IN"]
+
+
+def is_check_in(text: str) -> bool:
+    """Return whether a recorded agent line is one of the check-ins above."""
+    return any(text in lines.values() for lines in CHECK_INS)
 
 
 def spoken_digits(tail: Optional[str]) -> Optional[str]:

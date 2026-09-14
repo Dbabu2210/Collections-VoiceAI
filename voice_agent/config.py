@@ -18,10 +18,11 @@ class Settings:
     llm_model: str = "sarvam-105b-conversations"
     tts_model: str = "bulbul:v3"
     # The voice the agent is heard in. It has to match the name spoken in the
-    # greeting: a default of "aditya" here and "priya" from the environment meant
-    # the same agent introduced herself as Dhanushyaa in either voice depending on
-    # how Settings was built.
-    speaker: str = "priya"
+    # greeting: a default of "aditya" here and "priya" from the environment once meant
+    # the same agent introduced itself by one name in two different voices, depending
+    # on how Settings was built. "aditya" is a male bulbul:v3 voice and goes with
+    # AGENT_NAME "Aditya"; change the two together. Sarvam speaker names are lowercase.
+    speaker: str = "aditya"
     # Spoken in the greeting, on behalf of the bank named in the account evidence.
     # TRAI requires the caller to identify themselves, so this is never empty. The
     # spelling lives in personas/spoken.py, which is where the greeting is written.
@@ -68,11 +69,12 @@ class Settings:
     tts_codec: str = "wav"
     # bulbul:v3 accepts pace 0.5-2.0 and temperature 0-1; it has no pitch/loudness.
     # Sarvam's production guidance for support calls is a pace of 0.9-0.95, and a
-    # temperature of 0.3-0.5 where the words are regulated and carry amounts, which
-    # is every turn of this call. Higher temperature is for expressive delivery; here
-    # it mostly buys unpredictable emphasis on a rupee figure.
+    # temperature of 0.3-0.5 where the words are regulated and carry amounts. This runs
+    # at 0.6 instead, for a more expressive delivery - questions especially, which came
+    # out flat on a live Tamil call - at the cost of emphasis on a rupee figure
+    # varying more from one reading to the next.
     tts_pace: float = 0.95
-    tts_temperature: float = 0.45
+    tts_temperature: float = 0.6
     # Sarvam's own voice-agent guidance: 30 is the floor and the fastest first byte,
     # and 150 keeps a barge-in from having to wait out a long server-side chunk.
     tts_min_buffer_size: int = 30
@@ -81,6 +83,16 @@ class Settings:
     # stop. A short reply is spoken as one continuous line rather than as two
     # utterances with a round trip of silence between them.
     tts_segment_min_chars: int = 200
+    # Seconds of silence from the caller, with nothing playing, before the agent asks
+    # whether they are still on the line; 0 never asks. After `idle_prompt_limit`
+    # unanswered check-ins the call closes politely and hangs up.
+    idle_prompt_seconds: float = 5.0
+    idle_prompt_limit: int = 2
+    # A reply that has not started this long after the caller stopped gets the typing
+    # sound under the wait. A faster one gets nothing, so a quick answer never blips.
+    thinking_sound_delay_seconds: float = 0.7
+    # How long the typing plays after "I'll note that down", before the closing line.
+    note_typing_seconds: float = 1.8
     max_calls: int = 32
     max_provider_requests: int = 16
     call_timeout_seconds: float = 1800
@@ -120,6 +132,16 @@ class Settings:
                 raise ValueError("Worker limits and deadlines must be positive")
         if min(self.asr_gate_hangover_ms, self.asr_gate_pre_roll_ms) < 0:
             raise ValueError("Silence gate windows cannot be negative")
+        if (
+            min(
+                self.idle_prompt_seconds,
+                self.idle_prompt_limit,
+                self.thinking_sound_delay_seconds,
+                self.note_typing_seconds,
+            )
+            < 0
+        ):
+            raise ValueError("Check-in and typing-sound timings cannot be negative")
         if self.barge_in_min_partial_chars < 0:
             raise ValueError("The barge-in partial threshold cannot be negative")
         if 0 < self.asr_gate_hangover_ms <= self.asr_silence_ms:
@@ -157,7 +179,8 @@ class Settings:
             asr_model=os.getenv("SARVAM_ASR_MODEL", "saaras:v3"),
             llm_model=os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations"),
             tts_model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v3"),
-            speaker=os.getenv("SARVAM_SPEAKER", "priya"),
+            # Sarvam's speaker names are case-sensitive and lowercase; people type "Aditya".
+            speaker=os.getenv("SARVAM_SPEAKER", "aditya").strip().lower(),
             agent_name=os.getenv("AGENT_NAME", AGENT_NAME),
             output_sample_rate=int(os.getenv("OUTPUT_SAMPLE_RATE", "16000")),
             asr_transport=os.getenv("ASR_TRANSPORT", "realtime"),
@@ -175,10 +198,14 @@ class Settings:
             barge_in_min_partial_chars=int(os.getenv("BARGE_IN_MIN_PARTIAL_CHARS", "2")),
             tts_codec=os.getenv("SARVAM_TTS_CODEC", "wav"),
             tts_pace=float(os.getenv("TTS_PACE", "0.95")),
-            tts_temperature=float(os.getenv("TTS_TEMPERATURE", "0.45")),
+            tts_temperature=float(os.getenv("TTS_TEMPERATURE", "0.6")),
             tts_min_buffer_size=int(os.getenv("TTS_MIN_BUFFER_SIZE", "30")),
             tts_max_chunk_length=int(os.getenv("TTS_MAX_CHUNK_LENGTH", "150")),
             tts_segment_min_chars=int(os.getenv("TTS_SEGMENT_MIN_CHARS", "200")),
+            idle_prompt_seconds=float(os.getenv("IDLE_PROMPT_SECONDS", "5")),
+            idle_prompt_limit=int(os.getenv("IDLE_PROMPT_LIMIT", "2")),
+            thinking_sound_delay_seconds=float(os.getenv("THINKING_SOUND_DELAY_SECONDS", "0.7")),
+            note_typing_seconds=float(os.getenv("NOTE_TYPING_SECONDS", "1.8")),
             max_calls=int(os.getenv("MAX_CALLS", "32")),
             max_provider_requests=int(os.getenv("MAX_PROVIDER_REQUESTS", "16")),
             call_timeout_seconds=float(os.getenv("CALL_TIMEOUT_SECONDS", "1800")),

@@ -4,11 +4,12 @@ import asyncio
 import logging
 from contextlib import aclosing, asynccontextmanager
 from time import monotonic
-from typing import AsyncIterator, Optional, Sequence, Set, Union
+from typing import Any, AsyncIterator, Mapping, Optional, Sequence, Set, Union
 
 from voice_agent.config import Settings
-from voice_agent.personas.models import Guidance
+from voice_agent.personas.models import Guidance, ToolCall
 from voice_agent.personas.service import PersonaService
+from voice_agent.personas.spoken import NO_ANSWER_CLOSE, check_in_line
 from voice_agent.providers.factory import Providers
 from voice_agent.shared.diagnostics import OperationLog
 from voice_agent.shared.language import apply_transcript_language
@@ -21,13 +22,96 @@ from voice_agent.shared.models import (
     SessionResult,
     SpeechStarted,
 )
-from voice_agent.shared.ports import CallTransport, SynthesisStream
+from voice_agent.shared.ports import CallTransport, SynthesisStream, ToolGate
 from voice_agent.shared.pronunciation import for_speech
 from voice_agent.shared.streaming import SentenceBuffer, segmenter
 from voice_agent.shared.usage import current_usage
 
 InputEvent = Optional[Union[CallerInput, SpeechStarted]]
 _LOG = logging.getLogger(__name__)
+
+
+class _Typing:
+    """The typing sound under one reply: after a delay, and while an action runs.
+
+    A person working out an answer or looking something up is heard doing it; a model
+    doing the same is otherwise heard as dead air. The reasons overlap - a slow reply
+    that also runs an action - so the sound stays on while any of them holds.
+    """
+
+    def __init__(self, transport: CallTransport) -> None:
+        """Accept the transport whose pauses the sound is played under."""
+        self._transport = transport
+        self._holds = 0
+        self._cue: Optional[asyncio.Task[None]] = None
+        self._cue_held = False
+
+    def cue(self, delay: float) -> None:
+        """Start the sound after `delay` seconds, unless the voice has started by then.
+
+        A reply that begins quickly never hears it, so a fast answer does not blip.
+        """
+        self._cue = asyncio.create_task(self._after(delay))
+
+    async def _after(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._cue_held = True
+        await self.hold()
+
+    async def hold(self) -> None:
+        """Keep the sound on until the matching `release`."""
+        self._holds += 1
+        if self._holds == 1:
+            await self._transport.set_thinking(True)
+
+    async def release(self) -> None:
+        """End one reason for the sound; it stops once none is left."""
+        self._holds = max(self._holds - 1, 0)
+        if not self._holds:
+            await self._transport.set_thinking(False)
+
+    async def speaking(self) -> None:
+        """The voice has started, so the wait the delayed cue was covering is over."""
+        if self._cue is not None and not self._cue.done():
+            self._cue.cancel()
+            await asyncio.gather(self._cue, return_exceptions=True)
+        self._cue = None
+        if self._cue_held:
+            self._cue_held = False
+            await self.release()
+
+    async def close(self) -> None:
+        """End every reason at once: the reply finished, failed, or was talked over."""
+        await self.speaking()
+        if self._holds:
+            self._holds = 0
+            await self._transport.set_thinking(False)
+
+
+class _CuedGate:
+    """Hold the typing sound for as long as a requested action takes to run."""
+
+    def __init__(self, gate: ToolGate, typing: _Typing) -> None:
+        """Wrap one call's gate; every decision stays the gate's own."""
+        self._gate = gate
+        self._typing = typing
+
+    @property
+    def schemas(self) -> Sequence[Mapping[str, Any]]:
+        """Return the wrapped gate's function schemas."""
+        return self._gate.schemas
+
+    def begin_round(self) -> bool:
+        """Consume one of the wrapped gate's tool rounds."""
+        return self._gate.begin_round()
+
+    async def execute(self, call: ToolCall) -> str:
+        """Run the action through the gate, with the typing sound under the wait."""
+        await self._typing.hold()
+        try:
+            return await self._gate.execute(call)
+        finally:
+            await self._typing.release()
 
 
 class Orchestrator:
@@ -92,6 +176,7 @@ class Orchestrator:
         session: CallSession,
         transport: CallTransport,
         speech: Optional[SynthesisStream] = None,
+        typing: Optional[_Typing] = None,
     ) -> None:
         # Fixed before synthesis, and kept for the transcript and the model's own
         # history: what was heard is the record, and the next turn should reuse the
@@ -107,6 +192,9 @@ class Orchestrator:
                 async with aclosing(audio_stream) as stream:
                     _LOG.info("Call %s: waiting for TTS audio", session.request.call_id)
                     async for audio in stream:
+                        if typing is not None:
+                            # The typing covers the wait for the voice, never the voice.
+                            await typing.speaking()
                         _LOG.info(
                             "Call %s: TTS audio ready (%.2fs, %s Hz)",
                             session.request.call_id,
@@ -131,8 +219,52 @@ class Orchestrator:
         count = 0
         # Actions are offered only while a policy is present to gate them. Without a
         # persona service there is nothing to decide what the model may actually do.
-        gate = self._personas.actions(session) if self._personas is not None else None
-        async with self._synthesis(session, transport) as speech:
+        # The typing sound covers a reply that is slow to start, and any action it runs.
+        typing = _Typing(transport)
+        gate: Optional[ToolGate] = (
+            _CuedGate(self._personas.actions(session), typing)
+            if self._personas is not None
+            else None
+        )
+        # The model is asked while the voice socket opens, not after it. Opening the
+        # socket took about 0.8 s on a live call, and every model turn waited that long
+        # before its request was even sent. The text waits in the queue until it is ready.
+        deltas: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        producer = asyncio.create_task(self._produce(session, guidance, gate, deltas))
+        typing.cue(self._settings.thinking_sound_delay_seconds)
+        try:
+            async with self._synthesis(session, transport) as speech:
+                while (delta := await deltas.get()) is not None:
+                    count += len(delta)
+                    for text in sentences.push(delta):
+                        await self._deliver(text, session, transport, speech, typing)
+                # A failed stream ends with the same sentinel; awaiting it raises the error.
+                await producer
+                tail = sentences.flush()
+                if tail:
+                    await self._deliver(tail, session, transport, speech, typing)
+        finally:
+            # Barge-in lands here too, and the model's stream is closed, never left open.
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+            await typing.close()
+        if not count:
+            raise ValueError("Language provider returned an empty reply")
+
+    async def _produce(
+        self,
+        session: CallSession,
+        guidance: Guidance,
+        gate: Optional[ToolGate],
+        deltas: asyncio.Queue[Optional[str]],
+    ) -> None:
+        """Stream the model's reply into the queue, always ending it with a sentinel.
+
+        The reply bound is enforced here rather than by the reader, so text can never
+        pile up in the queue past it while the socket is still opening.
+        """
+        count = 0
+        try:
             async with aclosing(
                 self._providers.llm.stream(self._history(session, guidance), gate)
             ) as stream:
@@ -140,13 +272,9 @@ class Orchestrator:
                     count += len(delta)
                     if count > self._settings.max_reply_chars:
                         raise ValueError("Reply exceeded configured character bound")
-                    for text in sentences.push(delta):
-                        await self._deliver(text, session, transport, speech)
-                tail = sentences.flush()
-                if tail:
-                    await self._deliver(tail, session, transport, speech)
-        if not count:
-            raise ValueError("Language provider returned an empty reply")
+                    deltas.put_nowait(delta)
+        finally:
+            deltas.put_nowait(None)
 
     async def _opening(self, session: CallSession, transport: CallTransport) -> bool:
         started = monotonic()
@@ -172,6 +300,52 @@ class Orchestrator:
                 for segment in segments:
                     await self._deliver(segment, session, transport, speech)
         return False
+
+    async def _note_down(self, transport: CallTransport) -> None:
+        """Let the caller hear the note being typed, when there is a sound to hear.
+
+        With no sound the pause is skipped: silence between two lines is dead air, not
+        somebody writing.
+        """
+        try:
+            if await transport.set_thinking(True):
+                await asyncio.sleep(self._settings.note_typing_seconds)
+        finally:
+            await transport.set_thinking(False)
+
+    async def _check_in(self, session: CallSession, transport: CallTransport, attempt: int) -> bool:
+        """Ask whether a silent caller is still there, or close once they never answered.
+
+        `attempt` counts the check-ins already made since the caller last spoke. Returns
+        True for the close, which ends the call. Spoken verbatim, like the opening:
+        there is nothing for a model to decide, and a model round trip would be another
+        second of the silence being asked about.
+        """
+        started = monotonic()
+        usage = current_usage()
+        closing = attempt >= self._settings.idle_prompt_limit
+        try:
+            async with asyncio.timeout(self._settings.turn_timeout_seconds):
+                if closing:
+                    line = NO_ANSWER_CLOSE.get(session.language) or NO_ANSWER_CLOSE["en-IN"]
+                else:
+                    line = check_in_line(attempt, session.language)
+                    # Set before it is spoken, so an "ஆமா" said over it still answers
+                    # the check-in rather than whatever was asked before the silence.
+                    session.conversation.presence_check = True
+                async with self._synthesis(session, transport) as speech:
+                    await self._deliver(line, session, transport, speech)
+            if closing:
+                session.conversation.disposition = "no_answer"
+            return closing
+        finally:
+            if usage is not None:
+                usage.turn(
+                    "idle_prompt",
+                    monotonic() - started,
+                    language=session.language,
+                    closing=closing,
+                )
 
     async def _turn(
         self, incoming: CallerInput, session: CallSession, transport: CallTransport
@@ -229,6 +403,10 @@ class Orchestrator:
             if guidance.spoken_override:
                 async with self._synthesis(session, transport) as speech:
                     await self._deliver(guidance.spoken_override, session, transport, speech)
+                    if guidance.then_note:
+                        # "I'll note that down", the sound of it being noted, then the close.
+                        await self._note_down(transport)
+                        await self._deliver(guidance.then_note, session, transport, speech)
             else:
                 with OperationLog(session.request.call_id, "reply generation and delivery"):
                     await self._reply(session, transport, guidance)
@@ -248,6 +426,13 @@ class Orchestrator:
         pending: Optional[CallerInput] = None
         exhausted = False
         turns = 0
+        # The silence the check-ins listen for: nothing from the caller and nothing
+        # playing since `quiet_since`. A speech onset with no transcript holds them off,
+        # but only for a few windows, since an onset that never becomes words was noise.
+        idle = self._settings.idle_prompt_seconds
+        quiet_since = monotonic()
+        caller_speaking = False
+        check_ins = 0
         if session.request.opening:
             reply = asyncio.create_task(self._opening(session, transport))
         try:
@@ -269,13 +454,34 @@ class Orchestrator:
                     waiting.add(reply)
                 if not waiting:
                     break
-                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                timeout: Optional[float] = None
+                if (
+                    idle
+                    and reply is None
+                    and pending is None
+                    and receiver is not None
+                    and not session.pending_transcript
+                ):
+                    window = idle * 3 if caller_speaking else idle
+                    timeout = max(quiet_since + window - monotonic(), 0.0)
+                done, _ = await asyncio.wait(
+                    waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    # Silence for the whole window: ask whether they are still there, or
+                    # close the call once the check-ins have gone unanswered.
+                    caller_speaking = False
+                    reply = asyncio.create_task(self._check_in(session, transport, check_ins))
+                    check_ins += 1
+                    continue
                 if receiver is not None and receiver in done:
                     incoming = receiver.result()
                     receiver = None
+                    quiet_since = monotonic()
                     if incoming is None:
                         exhausted = True
                     elif isinstance(incoming, SpeechStarted):
+                        caller_speaking = True
                         if reply is not None and not reply.done():
                             _LOG.info(
                                 "Call %s: VAD detected speech; cancelling active response "
@@ -291,10 +497,13 @@ class Orchestrator:
                             reply = None
                             session.interrupted_turns += 1
                     else:
+                        caller_speaking = False
+                        check_ins = 0
                         pending = incoming
                 if reply is not None and reply in done:
                     terminal = reply.result()
                     reply = None
+                    quiet_since = monotonic()
                     if terminal:
                         break
             state = session.conversation
