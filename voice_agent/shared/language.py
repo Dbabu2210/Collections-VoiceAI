@@ -18,7 +18,8 @@ The decision is now three tiers, highest first:
 3. **After that, two consecutive turns to change it.** Recognition splits a code-mixer
    into fragments that are each unambiguous on their own, and following every fragment
    is what produced the thirteen flips. A caller who mixes wants the agent to mix, not
-   to switch languages at them, so one clear fragment is never enough on its own.
+   to switch languages at them, so one clear fragment is never enough on its own. A
+   whole sentence is not a fragment, though: a long, clear turn switches at once.
 
 Short utterances never decide anything: "Yeah", "சரி", "hmm" carry no signal.
 """
@@ -66,9 +67,18 @@ STRONG_MAJORITY = 0.85
 # A softer majority only counts when the following turn agrees with it.
 WEAK_MAJORITY = 0.65
 CONSECUTIVE_WEAK_TURNS = 2
+# A decisive turn at least this long switches even after the language has settled. The
+# two-turn rule is for recognition fragments, and a sentence this long is the caller
+# changing language. A live call went back to Tamil for its last turn - yes, and what
+# happens if I don't pay - and was answered in English, because the second turn never
+# came. At 40 the recorded thirteen-flip call switches eight times again; at 50, six.
+SENTENCE_LETTERS = 50
 
 _TAMIL = re.compile(r"[஀-௿]")
 _LATIN = re.compile(r"[A-Za-z]")
+# Said inside Tamil sentences all the time, in Latin letters: "ஆமா sir சொல்லுங்க sir"
+# counted a third English. They say nothing about which language is being spoken.
+_HONORIFICS = re.compile(r"\b(?:sir|madam|mam|ma'am|ok|okay)\b", re.I)
 
 # Naming a language is not asking for it: "my English is bad" is not a request. A
 # request pairs the name with an instruction, a postposition, or a bare "please".
@@ -141,7 +151,7 @@ def script_language(text: str) -> Tuple[Optional[str], bool]:
         tuple: A supported language code or None, and True when one script holds a
         strong enough majority to switch on this turn alone.
     """
-    tamil, latin = letter_counts(text)
+    tamil, latin = letter_counts(_HONORIFICS.sub(" ", text))
     total = tamil + latin
     if total < MIN_DETECTION_LETTERS:
         return None, False
@@ -211,8 +221,12 @@ def apply_transcript_language(session: CallSession, transcript: Transcript) -> N
         session.language_pending = ""
         session.language_pending_turns = 0
         return
-    if decisive and not session.language_settled:
-        # Nothing has been established yet: this is the caller choosing the language.
+    if decisive and (
+        not session.language_settled
+        or sum(letter_counts(_HONORIFICS.sub(" ", text))) >= SENTENCE_LETTERS
+    ):
+        # Nothing has been established yet, so this is the caller choosing the language,
+        # or it is a whole sentence, which is the caller changing it.
         session.language_settled = True
         select_language(session, evidence)
         return

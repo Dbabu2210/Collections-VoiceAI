@@ -257,3 +257,43 @@ class NamingTwoLanguagesTests(unittest.TestCase):
         for text in ("I do not have the reference number for that payment", "yes okay fine"):
             heard(session, Transcript(text, "unknown"))
         self.assertEqual(session.language, "ta-IN")
+
+
+class ReturningToTamilTests(unittest.TestCase):
+    """A caller went back to Tamil for the last turn and was answered in English.
+
+    From `output/demo/0a515d30…json`. The turn was a whole sentence and still read as weak
+    Tamil, because the two "sir"s and "I think" were a sixth of its letters. And once the
+    call had settled, even a decisive turn needed a second one, which a call's last turn
+    never gets.
+    """
+
+    LAST = "ஆமாம் sir, I think அது பண்ண முடியும்னு நினைக்கிறேன். அப்படி பண்ணலைன்னா என்ன sir ஆகும்?"
+
+    def test_honorifics_do_not_make_a_tamil_sentence_english(self) -> None:
+        self.assertEqual(script_language(self.LAST), ("ta-IN", True))
+        self.assertEqual(script_language("ஆமா sir சொல்லுங்க sir"), ("ta-IN", True))
+
+    def test_honorifics_alone_still_change_nothing(self) -> None:
+        state = session("en-IN")
+        state.language_settled = True
+        say(state, "okay okay sir madam okay", "ta-IN")
+        self.assertEqual(state.language_history, ["en-IN"])
+
+    def test_the_saved_call_now_ends_in_tamil(self) -> None:
+        state = session("ta-IN")
+        for text in (
+            "ஆமா sir சொல்லுங்க sir",
+            "இது சார் இது எவ்வளவு நாள் days பாஸ் டியூ சார் இது?",
+            "Yes sir, I'm on the call.",
+            "And I don't think I'll be able to pay it anytime soon, sir.",
+            "And I need to I'm waiting for my salary so I need to see what I can do.",
+            "I think probably in like",
+            "10, 12 days.",
+            "I think I can pay around 25,000, that's okay.",
+            self.LAST,
+        ):
+            say(state, text)
+        self.assertEqual(state.language, "ta-IN")
+        # English when they moved to it, and Tamil again on the one sentence that came back.
+        self.assertEqual(state.language_history, ["ta-IN", "en-IN", "ta-IN"])

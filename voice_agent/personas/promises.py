@@ -171,6 +171,23 @@ class PromisePolicy:
             state.proposed_date = None
             state.promise_read_back = False
             state.disposition = "promise_to_pay_confirmed"
+            # A yes that also asks something is not answered with a fixed line. A live call
+            # heard "ஆமாம் sir, I think அது பண்ண முடியும்னு நினைக்கிறேன். அப்படி
+            # பண்ணலைன்னா என்ன sir ஆகும்?" - yes, and what happens if I don't - and replied
+            # "Perfect, thank you! I'll note that down" before hanging up on the question.
+            # The promise still stands and the call still ends; the model says it, having
+            # answered first.
+            if Topic.CUSTOMER_QUESTION in assessment.topics:
+                # Named here because a terminal turn withholds the evidence figures.
+                return Guidance(
+                    "They confirmed "
+                    + rupees(pending.amount)
+                    + " by "
+                    + spoken_date(pending.due_date)
+                    + ", and it is recorded. After answering them, acknowledge that commitment "
+                    "in those words. This is not a received payment.",
+                    terminal=True,
+                )
             # Spoken Tamil, not written Tamil. The literary version of this line -
             # "உங்கள் வாக்குறுதியை இந்த அழைப்பின் முடிவுடன் பதிவு செய்கிறேன்" - was
             # answered with "புரியல" on a live call.
