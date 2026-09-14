@@ -90,7 +90,7 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             SlowTerminalStore(),
             outcomes,
             ImmediateGateway(),
-            Settings(persistence_timeout_seconds=0.01),
+            Settings(persistence_timeout_seconds=0.01, usage_log_dir=""),
         )
         outcome = await manager.run(
             CallRequest("attempt", "account", "prompt"), ScriptedTransport([])

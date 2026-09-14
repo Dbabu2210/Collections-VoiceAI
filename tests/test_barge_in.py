@@ -5,15 +5,18 @@ import unittest
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, AsyncIterator, List, Optional, Sequence, Union
 
+from tools.demo.realtime_transport import RealtimeMicrophoneTransport
 from voice_agent.config import Settings
 from voice_agent.orchestration.orchestrator import Orchestrator
 from voice_agent.providers.factory import Providers
+from voice_agent.shared.errors import ProviderError
 from voice_agent.shared.models import (
     Audio,
     CallerInput,
     CallRequest,
     CallSession,
     Message,
+    PartialTranscript,
     SpeechStarted,
     Transcript,
 )
@@ -194,4 +197,143 @@ class StreamingSynthesisBargeInTests(unittest.IsolatedAsyncioTestCase):
         )
         await engine.run(session, transport)
         self.assertEqual(tts.languages, ["en-IN", "ta-IN"])
+        self.assertEqual(tts.open_sockets, 0)
+
+
+class ScriptedEvents:
+    """A TranscriptionStream whose events() yields a fixed sequence, then ends.
+
+    _receive only consumes events(); feed/set_language are never called here, so the
+    transport can be driven without a device, a socket, or PyAudio.
+    """
+
+    def __init__(self, events: Sequence[object]) -> None:
+        self._events = events
+
+    async def events(self) -> AsyncIterator[object]:
+        for event in self._events:
+            yield event
+
+
+class RealtimeBargeInTriggerTests(unittest.IsolatedAsyncioTestCase):
+    """The realtime transport decides *when* SpeechStarted reaches the orchestrator."""
+
+    async def _forward(self, events: Sequence[object], **kwargs: object) -> List[object]:
+        # _receive never touches the device or recognizer, so both can be None.
+        transport = RealtimeMicrophoneTransport(None, None, **kwargs)  # type: ignore[arg-type]
+        await transport._receive(ScriptedEvents(events))
+        out: List[object] = []
+        while not transport._events.empty():
+            out.append(transport._events.get_nowait())
+        return out
+
+    async def test_barge_in_fires_on_first_real_partial_not_onset(self) -> None:
+        final = CallerInput(text="hello there", transcript=Transcript("hello there", "en-IN", 0.9))
+        out = await self._forward(
+            [SpeechStarted(), PartialTranscript("he"), PartialTranscript("hello"), final]
+        )
+        # Raw onset is suppressed; exactly one SpeechStarted from the first real partial.
+        self.assertEqual(sum(isinstance(event, SpeechStarted) for event in out), 1)
+        self.assertIsInstance(out[0], SpeechStarted)
+        self.assertEqual(out[1], final)
+        self.assertEqual(len(out), 2)
+
+    async def test_short_partials_below_threshold_do_not_trigger(self) -> None:
+        final = CallerInput(text="nope")
+        out = await self._forward(
+            [SpeechStarted(), PartialTranscript("no"), PartialTranscript("nope"), final],
+            barge_in_min_partial_chars=3,
+        )
+        # "no" (2 chars) is below the threshold; "nope" (4) crosses it.
+        self.assertEqual(sum(isinstance(event, SpeechStarted) for event in out), 1)
+        self.assertIsInstance(out[0], SpeechStarted)
+        self.assertEqual(out[-1], final)
+
+    async def test_onset_trigger_preserved_when_partial_gating_disabled(self) -> None:
+        final = CallerInput(text="hello")
+        out = await self._forward(
+            [SpeechStarted(), PartialTranscript("hello"), final],
+            barge_in_on_partial=False,
+        )
+        # Legacy behaviour: onset is forwarded, partials never are.
+        self.assertIsInstance(out[0], SpeechStarted)
+        self.assertEqual(out[1], final)
+        self.assertEqual(len(out), 2)
+
+    async def test_rearm_only_after_a_final_chunk(self) -> None:
+        chunk = CallerInput(text="hello", continues=True)
+        first = CallerInput(text="world")
+        again = CallerInput(text="again")
+        out = await self._forward(
+            [
+                SpeechStarted(),
+                PartialTranscript("hello"),  # fires barge-in #1
+                chunk,  # continues=True: does NOT re-arm
+                PartialTranscript("world"),  # same utterance, armed is spent -> no fire
+                first,  # final: re-arms
+                SpeechStarted(),  # new onset, suppressed
+                PartialTranscript("again"),  # fires barge-in #2
+                again,
+            ]
+        )
+        # SpeechStarted is a field-less frozen dataclass, so instances compare equal;
+        # count and position, not identity, are what distinguish the two barge-ins.
+        self.assertEqual(
+            sum(isinstance(event, SpeechStarted) for event in out),
+            2,
+            "A continued chunk must not re-arm barge-in",
+        )
+        self.assertEqual(
+            [event for event in out if isinstance(event, CallerInput)], [chunk, first, again]
+        )
+        self.assertIsInstance(out[0], SpeechStarted)
+        # The second barge-in lands immediately after the final chunk re-armed the trigger.
+        self.assertIsInstance(out[out.index(first) + 1], SpeechStarted)
+
+
+class ParallelSocketTests(unittest.IsolatedAsyncioTestCase):
+    """The model is asked while the voice socket opens, and nothing is left open."""
+
+    async def test_the_model_request_starts_before_the_socket_finishes_opening(self) -> None:
+        asked = asyncio.Event()
+
+        class WatchedLLM:
+            async def stream(
+                self, messages: Sequence[Message], gate: Optional[ToolGate] = None
+            ) -> AsyncGenerator[str, None]:
+                asked.set()
+                yield "hello. "
+
+        class SlowSocketTTS(FakeStreamingTTS):
+            @asynccontextmanager
+            async def open(self, language: str) -> AsyncIterator[FakeSynthesisStream]:
+                # In the old order the model was only asked once this had returned.
+                await asyncio.wait_for(asked.wait(), 1)
+                async with FakeStreamingTTS.open(self, language) as stream:
+                    yield stream
+
+        tts = SlowSocketTTS()
+        engine = Orchestrator(
+            Providers(FakeASR(), WatchedLLM(), FakeTTS(), streaming_tts=tts), Settings()
+        )
+        transport = ScriptedTransport([CallerInput(text="hi")], wants_audio=True)
+        await engine.run(CallSession(CallRequest("one", "account", "prompt")), transport)
+        self.assertEqual(transport.text, ["hello."])
+        self.assertEqual(tts.open_sockets, 0)
+
+    async def test_a_model_error_fails_the_turn_and_closes_the_socket(self) -> None:
+        class BrokenLLM:
+            async def stream(
+                self, messages: Sequence[Message], gate: Optional[ToolGate] = None
+            ) -> AsyncGenerator[str, None]:
+                yield "partial "
+                raise ProviderError("model failed")
+
+        tts = FakeStreamingTTS()
+        engine = Orchestrator(
+            Providers(FakeASR(), BrokenLLM(), FakeTTS(), streaming_tts=tts), Settings()
+        )
+        transport = ScriptedTransport([CallerInput(text="hi")], wants_audio=True)
+        with self.assertRaises(ProviderError):
+            await engine.run(CallSession(CallRequest("one", "account", "prompt")), transport)
         self.assertEqual(tts.open_sockets, 0)

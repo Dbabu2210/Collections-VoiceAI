@@ -185,13 +185,75 @@ class LiveKitParityTests(unittest.TestCase):
         # LiveKit fixes the TTS language at construction; without this the voice
         # stays Tamil after the caller asks for English.
         self.assertIn("update_options(target_language_code=", self.source)
+        # And the instructions with it, or a caller who moved to Tamil keeps being
+        # steered by the English prompt for the rest of the session.
+        self.assertIn("await self.update_instructions(", self.source)
 
     def test_the_harness_applies_the_pronunciation_fix_before_synthesis(self) -> None:
         self.assertIn("def tts_node", self.source)
         self.assertIn("for_speech(chunk", self.source)
 
     def test_both_stacks_open_with_the_same_words(self) -> None:
+        # Both stacks take the prompt for the caller's language from the same place.
         self.assertIn(
-            "from voice_agent.personas.prompt import COLLECTIONS_PROMPT, OPENINGS", self.source
+            "from voice_agent.personas.prompts_new import collections_prompt", self.source
         )
+        self.assertRegex(
+            self.source,
+            r"from voice_agent\.personas\.spoken import \(?[^)]*\bAGENT_NAME\b[^)]*\bOPENINGS\b",
+        )
+        # One spelling of the name, read from where the greeting is written.
+        self.assertIn('os.getenv("AGENT_NAME", AGENT_NAME)', self.source)
+        # The greeting is built from the account record, in one place, for both stacks.
+        self.assertIn("opening_line(record, language", self.source)
         self.assertNotIn('"ta-IN": "வணக்கம்', self.source, "The opening is shared, not copied")
+
+
+class NamingTwoLanguagesTests(unittest.TestCase):
+    """A live call pinned itself to English when the caller asked for Tamil.
+
+    The caller said "Madam தமிழ்ல பேசுங்க Madam எதுக்கு English-ல பேசிட்டு
+    இருக்கீங்க" - speak Tamil, why are you speaking English. Both languages are
+    named, and dictionary order answered English: the one being complained about.
+    Because an explicit request also pins, the call could never return to Tamil.
+    """
+
+    COMPLAINT = "Madam தமிழ்ல பேசுங்க Madam எதுக்கு English-ல பேசிட்டு இருக்கீங்க நீங்க"
+
+    def test_the_request_is_the_language_not_being_spoken(self) -> None:
+        self.assertEqual(requested_language(self.COMPLAINT, "en-IN"), "ta-IN")
+
+    def test_the_mirror_image_asks_for_english(self) -> None:
+        mirror = "என் தமிழ் நல்லா இல்ல, English-ல பேசுங்க"
+        self.assertEqual(requested_language(mirror, "ta-IN"), "en-IN")
+
+    def test_one_named_language_is_unaffected_by_what_is_being_spoken(self) -> None:
+        for current in ("en-IN", "ta-IN", None):
+            with self.subTest(current=current):
+                self.assertEqual(requested_language("தமிழ்ல சொல்லுங்க", current), "ta-IN")
+                self.assertEqual(requested_language("can you speak in English", current), "en-IN")
+
+    def test_the_saved_call_now_ends_in_tamil(self) -> None:
+        # Exactly the utterances from output/demo/fd4b14da…json, which ended en-IN.
+        session = CallSession(CallRequest("call", "account", "policy", language="ta-IN"))
+        for text in (
+            "Hello",
+            "When time comes and says",
+            self.COMPLAINT,
+            "Madam",
+            "நான் already pay பண்ணிட்டேன் madam",
+            "I do not",
+        ):
+            heard(session, Transcript(text, "unknown"))
+        self.assertEqual(session.language, "ta-IN")
+        self.assertTrue(session.language_pinned)
+        # English before the request, Tamil after it, and nothing after that.
+        self.assertEqual(session.language_history, ["ta-IN", "en-IN", "ta-IN"])
+
+    def test_a_later_english_turn_cannot_unpin_the_request(self) -> None:
+        session = CallSession(CallRequest("call", "account", "policy", language="en-IN"))
+        heard(session, Transcript(self.COMPLAINT, "unknown"))
+        self.assertEqual(session.language, "ta-IN")
+        for text in ("I do not have the reference number for that payment", "yes okay fine"):
+            heard(session, Transcript(text, "unknown"))
+        self.assertEqual(session.language, "ta-IN")

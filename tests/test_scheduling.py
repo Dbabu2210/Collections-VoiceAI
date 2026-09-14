@@ -16,8 +16,10 @@ from voice_agent.personas.scheduling import (
     is_working_day,
     next_working_day,
     parse_callback,
+    spoken_day,
 )
 from voice_agent.shared.models import CallRequest, CallSession
+from voice_agent.shared.numbers import spoken_time
 
 
 def ist(text: str) -> datetime:
@@ -94,6 +96,12 @@ class CallbackParsingTests(unittest.TestCase):
                 self.assertIn("outside calling hours", reason)
                 self.assertIn(BUSINESS_END.strftime("%H:%M"), reason)
 
+    def test_a_refusal_gives_the_words_for_every_time_it_names(self) -> None:
+        _, reason = parse_callback("2026-09-07T07:00", now=FRIDAY)
+        self.assertIn("07:00 (say: seven in the morning)", reason)
+        self.assertIn("10:00 (say: ten in the morning)", reason)
+        self.assertIn("19:00 (say: seven in the evening)", reason)
+
     def test_the_boundary_hours_are_open_at_the_start_and_shut_at_the_end(self) -> None:
         self.assertIsNotNone(parse_callback("2026-09-07T10:00", now=FRIDAY)[0])
         self.assertIsNone(parse_callback("2026-09-07T19:00", now=FRIDAY)[0])
@@ -118,6 +126,17 @@ class ClockPromptTests(unittest.TestCase):
         self.assertIn("Monday, 7 September 2026", block)
         self.assertIn("11:00", block)
         self.assertIn("Asia/Kolkata", block)
+
+    def test_every_digit_date_and_time_carries_the_words_to_say_it(self) -> None:
+        # The digits stay for the schedule_callback argument. Given only those, a live
+        # call offered a window of "10.30" to "12.30" and the voice read two decimals.
+        block = clock(MONDAY).describe()
+        self.assertEqual(spoken_day(MONDAY.date()), "Monday, September seventh")
+        self.assertIn("Monday, 7 September 2026 (say: Monday, September seventh)", block)
+        self.assertIn("11:00 (say: eleven in the morning)", block)
+        self.assertIn("(say: " + spoken_time(BUSINESS_START) + ")", block)
+        self.assertIn("(say: seven in the evening)", block)
+        self.assertIn("Never say the digits", block)
 
     def test_the_block_always_carries_the_weekend_rule_and_a_time_question(self) -> None:
         block = clock(MONDAY).describe()

@@ -102,7 +102,7 @@ class HumanGateway:
 
 class CallTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.settings = Settings(max_calls=2)
+        self.settings = Settings(max_calls=2, usage_log_dir="")
         self.sessions = MemorySessionStore()
         self.outcomes = MemoryOutcomeRepository()
         self.llm = EchoLLM()
@@ -120,8 +120,11 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
             self.manager.run(self.request("one"), first),
             self.manager.run(self.request("two"), second),
         )
-        self.assertEqual(first.text, ["first.", "Thank you."])
-        self.assertEqual(second.text, ["second.", "Thank you."])
+        # One segment, not one per sentence: a short reply is spoken as a single
+        # continuous line, because splitting it puts a round trip of silence in the
+        # middle of it. See SentenceBuffer's min_chars.
+        self.assertEqual(first.text, ["first. Thank you."])
+        self.assertEqual(second.text, ["second. Thank you."])
         self.assertEqual(len(self.outcomes.outcomes), 2)
         self.assertTrue(all(r.status is CallStatus.COMPLETED for r in results))
         self.assertTrue(first.closed and second.closed)
@@ -179,8 +182,8 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         transport = ScriptedTransport([CallerInput(audio=Audio(b"\0\0" * 512))], True)
         result = await self.manager.run(self.request(), transport)
         self.assertIs(result.status, CallStatus.COMPLETED)
-        self.assertEqual(transport.text[0], "recognized caller.")
-        self.assertEqual(len(transport.audio), 2)
+        self.assertEqual(transport.text[0], "recognized caller. Thank you.")
+        self.assertEqual(len(transport.audio), 1)
 
     async def test_duplicate_id_is_rejected_without_taking_transport(self) -> None:
         await self.manager.run(self.request(), ScriptedTransport([]))
@@ -207,7 +210,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.active_calls, 0)
 
     async def test_timeout_records_failure_and_closes_transport(self) -> None:
-        settings = Settings(call_timeout_seconds=0.02)
+        settings = Settings(call_timeout_seconds=0.02, usage_log_dir="")
         manager = AgentManager(self.sessions, self.outcomes, self.orchestrator, settings)
         transport = BlockingTransport()
         result = await manager.run(self.request(), transport)

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import struct
 import unittest
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -45,7 +46,7 @@ from voice_agent.providers.sarvam import (
     SarvamTranscriptionStream,
 )
 from voice_agent.runtime import AgentRuntime
-from voice_agent.shared.audio import to_wav
+from voice_agent.shared.audio import SilenceGate, to_wav
 from voice_agent.shared.errors import ProviderError
 from voice_agent.shared.models import (
     Audio,
@@ -57,6 +58,7 @@ from voice_agent.shared.models import (
     Role,
     SpeechStarted,
 )
+from voice_agent.shared.usage import track_call
 
 
 def completion_event(
@@ -386,6 +388,45 @@ def audio_chunk(pcm: bytes, content_type: str = "audio/wav") -> AudioOutput:
     return AudioOutput(
         data=AudioOutputData(content_type=content_type, audio=base64.b64encode(pcm).decode("ascii"))
     )
+
+
+class MeteredStreamTests(unittest.IsolatedAsyncioTestCase):
+    """What reaches the socket is what is billed, so the gate is applied there."""
+
+    @staticmethod
+    def packet(level: int) -> Audio:
+        return Audio(struct.pack("<512h", *([level] * 512)))
+
+    async def test_silence_is_neither_sent_nor_counted_as_streamed(self) -> None:
+        socket = FakeRealtimeSocket([])
+        stream = SarvamTranscriptionStream(socket, SilenceGate(0.8, 0.32))
+        with track_call("call") as usage:
+            for _ in range(100):
+                await stream.feed(self.packet(20))
+        self.assertEqual(socket.sent, [])
+        self.assertEqual(usage.asr_stream_audio_seconds, 0.0)
+        self.assertGreater(usage.asr_stream_withheld_seconds, 2.5)
+
+    async def test_speech_reaches_the_socket_with_its_pre_roll(self) -> None:
+        socket = FakeRealtimeSocket([])
+        stream = SarvamTranscriptionStream(socket, SilenceGate(0.8, 0.32))
+        with track_call("call") as usage:
+            for _ in range(30):
+                await stream.feed(self.packet(20))
+            await stream.feed(self.packet(6000))
+        # Eleven packets: ten of pre-roll and the one that opened the gate.
+        self.assertEqual(len(socket.sent), 11)
+        self.assertAlmostEqual(usage.asr_stream_audio_seconds, 11 * 0.032, places=3)
+
+    async def test_an_ungated_stream_still_sends_every_packet(self) -> None:
+        socket = FakeRealtimeSocket([])
+        stream = SarvamTranscriptionStream(socket)
+        with track_call("call") as usage:
+            for _ in range(10):
+                await stream.feed(self.packet(20))
+        self.assertEqual(len(socket.sent), 10)
+        self.assertEqual(usage.asr_stream_withheld_seconds, 0.0)
+        self.assertAlmostEqual(usage.asr_stream_silence_seconds, 10 * 0.032, places=3)
 
 
 class StreamingRecognitionTests(unittest.IsolatedAsyncioTestCase):
