@@ -1,9 +1,18 @@
 # Tamil-first microphone demo
 
-The agent speaks first in Tamil, listens through PyAudio, detects response language
-with Sarvam, and switches its handling style according to the conversation. Use
-`--language en-IN` for an English opening; Tamil responses still switch the session
-to Tamil. Explicit language requests work through the same turn policy.
+The agent speaks first, listens through PyAudio, detects response language with
+Sarvam, and switches its handling style according to the conversation. `--language`
+picks the opening and the prompt the call starts on:
+
+```bash
+.venv/bin/python -m tools.demo --language ta-IN --account-id axis-loans-row-2   # Tamil (default)
+.venv/bin/python -m tools.demo --language en-IN --account-id axis-loans-row-2   # English
+```
+
+Each language has its own prompt in `voice_agent/personas/prompts_new.py`, and the
+prompt follows the caller rather than the flag: a call opened in Tamil moves to the
+English prompt once the caller settles into English, and back again. Explicit language
+requests work through the same turn policy.
 
 ## Install
 
@@ -77,6 +86,22 @@ the demo and saves the cancelled call's committed outcome. A spoken stop request
 lets the agent give a short closing message and finish normally. Metadata logs
 show selected language, persona, and disposition; completed replies are printed.
 
+When the caller says nothing for `IDLE_PROMPT_SECONDS` (5 s by default) and nothing is
+playing, the agent asks in both languages whether they are still there - "Hello,
+call-ல இருக்கீங்களா நீங்க? Are you still on the call?" - then once more in different
+words, and then closes politely and hangs up with the disposition `no_answer`.
+`IDLE_PROMPT_LIMIT` (2) is how many check-ins come before the close; `IDLE_PROMPT_SECONDS=0`
+turns them off. A bare "ஆமா" in answer to a check-in re-asks the question before it,
+so it can never confirm a promise read back earlier.
+
+Keyboard typing plays under a pause while the agent works: a reply that has not started
+after `THINKING_SOUND_DELAY_SECONDS` (0.7 s), an action such as a payment check, and a
+moment (`NOTE_TYPING_SECONDS`, 1.8 s) after "I'll note that down" once a promise is
+confirmed, before the closing line and hang-up. It only fills silence, never plays over
+the agent, and does not engage the echo guard. `--typing-volume` (0.3) sets its level
+and `--no-typing-sound` turns it off. The recording is CC BY 4.0; see
+`tools/demo/sounds/NOTICE`.
+
 By default, persistence is in memory during the call and the final result is saved
 under ignored `output/demo/<call-id>.json`. Confirmed promises, language changes,
 persona decisions, transcript, and interruption count are included. This is a local
@@ -90,7 +115,7 @@ performed by the demo.
 
 ## Scenario checklist
 
-Both languages use the same policy and evidence rules. These are manual examples,
+Both languages use the same policy and evidence rules, each through its own prompt. These are manual examples,
 not statements about the selected real account:
 
 | Situation | English example | Tamil example | Expected handling |
@@ -195,8 +220,13 @@ requires the user's permission. Instrumentation can be reviewed without running 
   handoff). Each one is resolved by `ActionGate` against the call's policy state before
   it runs, a refusal comes back to the model as the tool result, and both outcomes are
   recorded in the outcome's `tool_calls`. Recording a promise to pay is always refused.
-- A tool round is an extra model round trip the caller waits through in silence. The
-  budget is two rounds per turn; the added latency has not been measured on a live call.
+- A tool round is an extra model round trip the caller waits through, with the typing
+  sound under it. The budget is two rounds per turn; the added latency has not been
+  measured on a live call.
+- The typing sound comes out of the same speaker as the agent, so on an open speaker the
+  microphone hears it too. Barge-in waits for a partial transcript with real words, which
+  key clicks rarely produce; if the agent ever cancels its own reply during a pause, lower
+  `--typing-volume` or pass `--no-typing-sound`.
 - `shared/pronunciation.py` swaps a short list of formal English words for their Tamil
   equivalents before synthesis, because bulbul mispronounced them in a Tamil sentence.
   Everyday code-mix ("account", "payment", "phone") is deliberately left alone. The list

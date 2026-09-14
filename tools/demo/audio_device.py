@@ -3,16 +3,36 @@
 import asyncio
 import logging
 import queue
+import random
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, Optional, Tuple
+
+import numpy as np
 
 if TYPE_CHECKING:
     import pyaudio
 
+from voice_agent.shared.audio import from_wav
 from voice_agent.shared.models import Audio
 
 _LOG = logging.getLogger(__name__)
+
+# Keyboard typing, looped under a pause while the agent works something out. The
+# NOTICE beside it carries the recording's licence.
+TYPING_SOUND = Path(__file__).resolve().parent / "sounds" / "keyboard-typing.wav"
+# How long the typing takes to fade in or out: 60 ms at 16 kHz, enough that it never
+# clicks on or off.
+_BED_FADE_SAMPLES = 960
+
+
+def typing_sound() -> Audio:
+    """Return the bundled typing recording as 16 kHz mono PCM."""
+    audio = from_wav(TYPING_SOUND.read_bytes())
+    if audio.sample_rate != 16000:
+        raise ValueError("The typing sound must be 16 kHz to play on the demo device")
+    return audio
 
 
 class PlaybackBuffer:
@@ -25,6 +45,13 @@ class PlaybackBuffer:
         self._lock = threading.Lock()
         self._generation = 0
         self._sounded_at = 0.0
+        # The typing bed: its samples, where the loop has got to, the volume it plays at,
+        # and the gain it is at now versus the gain it is fading towards.
+        self._bed = np.zeros(0, dtype=np.float32)
+        self._bed_at = 0
+        self._bed_volume = 0.0
+        self._bed_gain = 0.0
+        self._bed_target = 0.0
 
     @property
     def generation(self) -> int:
@@ -47,13 +74,68 @@ class PlaybackBuffer:
             return True
 
     def read(self, count: int) -> bytes:
-        """Consume output and pad underruns with silence; never block for a producer."""
+        """Consume output and pad underruns with silence, or with the typing bed while on.
+
+        Never blocks for a producer. The bed only ever fills the padding, so it is heard
+        under a pause and never over the agent, and it does not count as the agent
+        sounding: the echo guard keeps listening to a caller who talks over the typing.
+        """
         with self._lock:
             data = bytes(self._data[:count])
             del self._data[:count]
             if data:
                 self._sounded_at = time.monotonic()
-        return data.ljust(count, b"\0")
+                # The fade keeps moving under speech, so a bed stopped as the voice
+                # starts has gone by the next pause instead of opening it at full volume.
+                self._ramp(len(data) // 2)
+            if not self._bed_target and not self._bed_gain:
+                return data.ljust(count, b"\0")
+            return data + self._bed_padding(count - len(data))
+
+    def _ramp(self, samples: int) -> np.ndarray:
+        """Return the bed's gain for the next samples, moving it towards its target."""
+        step = (self._bed_volume or 1.0) / _BED_FADE_SAMPLES
+        steps = np.arange(1, samples + 1, dtype=np.float32) * step
+        if self._bed_target >= self._bed_gain:
+            gains = np.minimum(self._bed_gain + steps, self._bed_target)
+        else:
+            gains = np.maximum(self._bed_gain - steps, self._bed_target)
+        if samples:
+            self._bed_gain = float(gains[-1])
+        return gains
+
+    def _bed_padding(self, size: int) -> bytes:
+        """Return `size` bytes of the looping bed at its current gain, fading as it goes."""
+        samples = size // 2
+        gains = self._ramp(samples)
+        if not self._bed.size or not samples:
+            return b"\0" * size
+        index = (self._bed_at + np.arange(samples)) % self._bed.size
+        self._bed_at = int((self._bed_at + samples) % self._bed.size)
+        mixed = np.clip(self._bed[index] * gains, -32768, 32767).astype("<i2")
+        return mixed.tobytes() + b"\0" * (size % 2)
+
+    def load_bed(self, pcm: bytes, volume: float) -> None:
+        """Keep the sound to loop under pauses, and the volume to play it at, 0 to 1."""
+        with self._lock:
+            self._bed = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float32)
+            self._bed_volume = min(max(volume, 0.0), 1.0)
+
+    def start_bed(self) -> bool:
+        """Fade the bed in under any pause from now on; return whether there is one."""
+        with self._lock:
+            if not self._bed.size or not self._bed_volume:
+                return False
+            if not self._bed_gain:
+                # Somewhere new in the recording each time, so no two pauses sound alike.
+                self._bed_at = random.randrange(self._bed.size)
+            self._bed_target = self._bed_volume
+            return True
+
+    def stop_bed(self) -> None:
+        """Fade the bed out over the next pause or stretch of speech."""
+        with self._lock:
+            self._bed_target = 0.0
 
     def sounded_within(self, seconds: float) -> bool:
         """Report whether agent PCM reached the hardware within the last `seconds`."""
@@ -61,14 +143,17 @@ class PlaybackBuffer:
             return bool(self._sounded_at) and time.monotonic() - self._sounded_at < seconds
 
     def clear(self) -> None:
-        """Drop queued output and invalidate any pending playback writer.
+        """Drop queued output, invalidate any pending playback writer, and stop the bed.
 
         The last frame handed to the hardware is still on its way to the speaker,
-        so the sounding timestamp deliberately survives an interrupt.
+        so the sounding timestamp deliberately survives an interrupt. The typing stops
+        at once rather than fading: the caller is the one talking now.
         """
         with self._lock:
             self._data.clear()
             self._generation += 1
+            self._bed_target = 0.0
+            self._bed_gain = 0.0
 
 
 class PyAudioDevice:
@@ -191,6 +276,20 @@ class PyAudioDevice:
     def interrupt(self) -> None:
         """Clear buffered PCM; the frame already handed to hardware cannot be recalled."""
         self._playback.clear()
+
+    def load_bed(self, audio: Audio, volume: float) -> None:
+        """Keep a 16 kHz sound to loop under pauses on request, at this volume (0 to 1)."""
+        if audio.sample_rate != 16000:
+            raise ValueError("The demo device plays only 16 kHz audio")
+        self._playback.load_bed(audio.pcm, volume)
+
+    def start_bed(self) -> bool:
+        """Play the loaded sound under any pause; return whether one is loaded."""
+        return self._playback.start_bed()
+
+    def stop_bed(self) -> None:
+        """Fade the looped sound out."""
+        self._playback.stop_bed()
 
     def close(self) -> None:
         """Stop native callbacks and release local devices; safe to repeat."""

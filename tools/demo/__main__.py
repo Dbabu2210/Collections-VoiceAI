@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
+from tools.demo.audio_device import typing_sound
 from tools.demo.evidence import load_axis_samples
 from tools.demo.realtime_transport import RealtimeMicrophoneTransport
 from tools.demo.transport import MicrophoneTransport
@@ -46,7 +47,8 @@ def parser() -> argparse.ArgumentParser:
         "--language",
         choices=sorted(OPENINGS),
         default="ta-IN",
-        help="Opening language; replies adapt dynamically",
+        help="Opening language, and the prompt the call starts on (ta-IN Tamil, en-IN "
+        "English). Both then follow the language the caller actually speaks.",
     )
     result.add_argument("--persona", default="empathetic_collector")
     result.add_argument(
@@ -67,6 +69,18 @@ def parser() -> argparse.ArgumentParser:
         help="Ignore the microphone for this long after agent audio reaches the speaker. "
         "Prevents the agent hearing itself on an open speaker; 0 restores full-duplex "
         "barge-in and requires a headset or an echo-cancelling input device.",
+    )
+    result.add_argument(
+        "--typing-volume",
+        type=float,
+        default=0.3,
+        help="Volume, 0 to 1, of the keyboard typing heard while the agent works out a slow "
+        "reply, runs an action, or notes a promise down",
+    )
+    result.add_argument(
+        "--no-typing-sound",
+        action="store_true",
+        help="Leave those pauses silent instead of playing the typing sound",
     )
     result.add_argument(
         "--asr",
@@ -132,6 +146,7 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
             async with runtime as manager:
                 recognizer = runtime.streaming_recognizer
                 echo_guard_seconds = args.echo_guard_ms / 1000
+                typing = None if args.no_typing_sound else typing_sound()
                 if recognizer is not None:
                     transport = await RealtimeMicrophoneTransport.open(
                         recognizer,
@@ -141,6 +156,8 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         echo_guard_seconds=echo_guard_seconds,
                         barge_in_on_partial=settings.barge_in_on_partial,
                         barge_in_min_partial_chars=settings.barge_in_min_partial_chars,
+                        typing=typing,
+                        typing_volume=args.typing_volume,
                     )
                 else:
                     transport = await MicrophoneTransport.open(
@@ -148,6 +165,8 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         args.output_device,
                         VadSettings(silence_ms=args.silence_ms),
                         echo_guard_seconds=echo_guard_seconds,
+                        typing=typing,
+                        typing_volume=args.typing_volume,
                     )
                 print(
                     "Preparing the greeting; microphone is active. "
@@ -238,6 +257,8 @@ def main() -> None:
         raise SystemExit("Unknown sample ID; use --list-samples to select an account")
     if args.echo_guard_ms < 0:
         raise SystemExit("--echo-guard-ms must be zero or positive")
+    if not 0 <= args.typing_volume <= 1:
+        raise SystemExit("--typing-volume must be between 0 and 1")
     settings = Settings.from_env()
     if args.asr:
         settings = replace(settings, asr_transport=args.asr)
