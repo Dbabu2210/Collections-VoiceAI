@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -51,6 +51,10 @@ class Topic(str, Enum):
     # digits of their own account, and handled the opposite way - nothing is read
     # back to a stranger, the call apologizes and ends.
     WRONG_PERSON = "wrong_person"
+    # "Shankar Dayal-oda பொண்டாட்டிகிட்ட பேசுறீங்க", "he's not home": the right number,
+    # but somebody else answering for the customer. Not a wrong number, so the call
+    # asks for the account holder instead of apologizing - and tells this person nothing.
+    THIRD_PARTY = "third_party"
     # Arithmetic, general knowledge, a joke, the weather. Nothing to do with this
     # account, and answering it turns a collections call into a chat assistant.
     OFF_TOPIC = "off_topic"
@@ -77,7 +81,7 @@ class Assessment(BaseModel):
     # A date said as a span - "1 week", "10 நாள்" - so the read-back can name the span
     # next to the date it resolves to, instead of a date the customer never said.
     date_span_count: Optional[int] = Field(default=None, ge=1, le=365)
-    date_span_unit: Optional[Literal["day", "week"]] = None
+    date_span_unit: Optional[Literal["day", "week", "month"]] = None
     # "Okay" or "So" on its own: not an answer to anything, so it spends no ask.
     filler_only: bool = False
 
@@ -210,6 +214,8 @@ class ToolAudit:
 
     `allowed` records the gate's decision, not the model's intent: a denied call
     never reached `agent_tools`, and `detail` then carries the refusal the model saw.
+    A callback the call policy booked itself, after a read-back, is recorded here too,
+    and its `detail` says so.
     """
 
     tool: str
@@ -271,6 +277,46 @@ class ConversationState:
     # Set when the agent has just asked whether the caller is still on the line, so a
     # bare "ஆமா" is read as an answer to that and never as a yes to a pending read-back.
     presence_check: bool = False
+    # Set once the person on the line has answered the opening's identity question
+    # without denying it. Until then a bare "இல்ல" means they are not the customer.
+    identity_confirmed: bool = False
+    # Set while somebody else is answering for the customer: nothing about the account
+    # reaches them, and the call asks for the account holder instead.
+    third_party: bool = False
+    # How many times they have said they cannot pay. Only the first hears the CIBIL point.
+    refusals: int = 0
+    # Set once the CIBIL score has come up - on a refusal, a part offer, their own question
+    # about it, or a customer who means to pay asking for more time. Whichever is first is
+    # the only one: the same fact said twice in a call starts to sound like pressure.
+    cibil_stated: bool = False
+    # Set once a part offer has had its one push for the full amount.
+    full_amount_pushed: bool = False
+    # Set on the turn the full amount is asked for and cleared on the next, so only the
+    # reply to that question can be read as keeping to the earlier offer.
+    awaiting_full_answer: bool = False
+    # Set while the call is arranging a callback - the day, the time, the read-back -
+    # and cleared once it is booked, given up on, or an offer of money takes over.
+    arranging_callback: bool = False
+    # The slot gathered so far, from what the customer said or what they agreed to.
+    callback_day: Optional[date] = None
+    callback_time: Optional[time] = None
+    # The instant last read back to them, and the fixed line the flow last chose. The
+    # line is compared with the transcript, so a read-back that was talked over is
+    # never booked on the strength of a later "சரி".
+    callback_offer: Optional[datetime] = None
+    callback_line: str = ""
+    callback_kind: str = ""
+    # Answers in the flow with nothing usable in them; the second one ends it.
+    callback_unusable: int = 0
+    callback_booked: Optional[datetime] = None
+    # Set once a caller who wants to talk now, not be called back, has restarted the ask
+    # ladder: once a call, so a caller who keeps saying it still reaches an end.
+    asks_restarted: bool = False
+    # How many times the greeting has been said again because nobody heard it the first time.
+    opening_repeats: int = 0
+    # What the last reply spent - asks, once-per-call facts, the repeated greeting - as it
+    # stood before that reply, put back when the reply never reached the transcript.
+    unheard_restore: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
