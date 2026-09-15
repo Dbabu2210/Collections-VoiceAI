@@ -18,7 +18,7 @@ The Tamil versions are code-mixed on purpose. "call பண்ற AI assistant" i
 speaker says; the literary form of the same sentence is nobody's telephone voice.
 """
 
-from typing import Optional
+from typing import Dict, Optional
 
 from voice_agent.personas.models import AccountEvidence
 
@@ -64,6 +64,95 @@ WRONG_NUMBER_CLOSE = {
     "en-IN": "Oh, I see... I'm sorry, that's my mistake. Thanks for your time!",
 }
 
+# Said to a caller who turns abusive, and then the call ends. Nothing is argued with
+# and nothing is asked: a person will follow up, which is all this line promises.
+ABUSE_CLOSE = {
+    "ta-IN": "சரி, எங்க சக ஊழியர் உங்கள contact பண்ணுவாங்க. நன்றி.",
+    "en-IN": "Okay, a colleague will get in touch with you. Thank you.",
+}
+
+# Said when somebody other than the customer answers for them - a wife, a husband, a
+# relative. A recorded call heard "Shankar Dayal-oda பொண்டாட்டிகிட்ட பேசுறீங்க", went on
+# calling her Shankar, and told her how long the account had been overdue. These ask
+# for the account holder by the name the opening already said, and never by a pronoun
+# guessed from it: "அவங்க" is the respectful plural and assumes nothing.
+HOLDER_ASK = {
+    "ta-IN": "ஓ சரி. {name} இருக்காங்களா? அவங்க கிட்ட கொஞ்சம் phone குடுக்க முடியுமா?",
+    "en-IN": "Oh, okay. Is {name} there? Could you pass the phone to {name}?",
+}
+HOLDER_WAIT = {
+    "ta-IN": "சரி, wait பண்றேன்.",
+    "en-IN": "Sure, I'll wait.",
+}
+HOLDER_WHEN = {
+    "ta-IN": "சரி. {name}-அ எப்போ call பண்ணா பேச முடியும்?",
+    "en-IN": "Okay. When would be a good time to call {name}?",
+}
+
+# The callback, arranged in fixed words. Two recorded calls left it to the model: one
+# hung up on its own question about the time, and the other told the customer a
+# colleague would call on the fifteenth after they had asked for ten days. `{whom}` is
+# who gets the call - "உங்கள"/"you", or the account holder's name when somebody else
+# answered - and `{day}` and `{time}` are the words for a slot the customer gave or
+# agreed to, never one the agent picked and stated as settled. `{day}` names today and
+# tomorrow as such - "இன்னைக்கு, Tuesday, September fifteenth" - and the English lines
+# take `{on_day}`, which is the same words with "on" in front of any other day.
+CALLBACK_ASK = {
+    "ta-IN": "சரி. எங்க சக ஊழியர் {whom} திரும்ப call பண்ணுவாங்க. எந்த நாள், என்ன time-ல call பண்ணலாம்?",
+    "en-IN": "Okay. A colleague will call {whom} back. Which day, and what time, would suit?",
+}
+# Said when an answer had nothing usable in it: one concrete slot to say yes or no to.
+CALLBACK_ASK_AGAIN = {
+    "ta-IN": "ஒரு நாளும் time-உம் சொன்னா போதும். {day}, {time} {whom} call பண்ணலாமா?",
+    "en-IN": "Just a day and a time is enough. Could we call {whom} {on_day}, at {time}?",
+}
+# Whole hours say "o'clock": "eleven-க்கா, five-க்கா" was heard as "eleven ka, five ka".
+CALLBACK_TIMES = {
+    "ta-IN": "சரி. {day} அன்னைக்கு {whom} காலைல eleven o'clock-ஆ, இல்ல சாயங்காலம் five o'clock-ஆ, எப்போ call பண்ணலாம்?",
+    "en-IN": "Okay. Should we call {whom} {on_day}, at eleven o'clock in the morning, or at five o'clock in the evening?",
+}
+CALLBACK_READ_BACK = {
+    "ta-IN": "சரி. {day}, {time} {whom} call பண்ணலாமா?",
+    "en-IN": "Okay. So a colleague will call {whom} {on_day}, at {time}. Is that okay?",
+}
+# `{refused}` is the weekday the customer named. It is filled in, never written into
+# the line: a live call told a customer "Weekend-ல call பண்ண மாட்டோம்" about a Tuesday.
+CALLBACK_WEEKEND = {
+    "ta-IN": "{refused} அன்னைக்கு நாங்க call பண்ண மாட்டோம். {day}, {time} {whom} call பண்ணலாமா?",
+    "en-IN": "We don't call on a {refused}. Could we call {whom} {on_day}, at {time} instead?",
+}
+CALLBACK_WEEKEND_TIMES = {
+    "ta-IN": "{refused} அன்னைக்கு நாங்க call பண்ண மாட்டோம். {day} அன்னைக்கு {whom} காலைல eleven o'clock-ஆ, இல்ல சாயங்காலம் five o'clock-ஆ?",
+    "en-IN": "We don't call on a {refused}. Should we call {whom} {on_day} instead, at eleven o'clock in the morning, or at five o'clock in the evening?",
+}
+CALLBACK_HOURS = {
+    "ta-IN": "காலைல ten o'clock-ல இருந்து சாயங்காலம் seven o'clock வரைக்கும் தான் call பண்ணுவோம். {day}, {time} {whom} call பண்ணலாமா?",
+    "en-IN": "We only call between ten o'clock in the morning and seven o'clock in the evening. Could we call {whom} {on_day}, at {time}?",
+}
+# "I'll note that down", the sound of it being typed, then the booking said back.
+CALLBACK_NOTED = {
+    "ta-IN": "சரி, note பண்ணிக்கறேன்.",
+    "en-IN": "Okay, I'll note that down.",
+}
+CALLBACK_BOOKED = {
+    "ta-IN": "{day}, {time} எங்க சக ஊழியர் {whom} call பண்ணுவாங்க. நன்றி!",
+    "en-IN": "A colleague will call {whom} {on_day}, at {time}. Thank you!",
+}
+# Nothing was booked, so no day is named: a day here is a promise nobody recorded.
+CALLBACK_UNBOOKED = {
+    "ta-IN": "சரி, எங்க சக ஊழியர் {whom} திரும்ப call பண்ணுவாங்க. நன்றி!",
+    "en-IN": "Okay, a colleague will call {whom} back. Thank you!",
+}
+
+# Said once a call, the first time a customer who means to pay asks for more time: what
+# the overdue is doing to their CIBIL score, as a fact and never a threat. It goes in front
+# of the question asking when a colleague may call, or is handed to the model as the way
+# to say it. See `cibil_reminder_due` in `service.py`.
+CIBIL_REMINDER = {
+    "ta-IN": "புரியுது. ஒன்னு மட்டும் சொல்றேன் - இது already overdue-ல இருக்கறதால உங்க CIBIL score-அ affect பண்ணுது, சீக்கிரம் கட்டினா அது உங்களுக்கு நல்லது.",
+    "en-IN": "I understand. Just one thing - since this is already overdue, it is affecting your CIBIL score, so paying it soon is better for you.",
+}
+
 # Spoken when the caller has said nothing for a while and nothing is playing: a person
 # on a call asks whether the other side is still there rather than sitting in silence.
 # Both languages in one line, the call's own first, because silence says nothing about
@@ -106,6 +195,16 @@ def check_in_line(attempt: int, language: str) -> str:
     """Return the check-in for this attempt (from zero), in the call's language."""
     lines = CHECK_INS[min(attempt, len(CHECK_INS) - 1)]
     return lines.get(language) or lines["en-IN"]
+
+
+def holder_line(lines: Dict[str, str], name: str, language: str) -> str:
+    """Return one of the account-holder lines, naming the customer, in the call's language."""
+    return (lines.get(language) or lines["en-IN"]).format(name=name)
+
+
+def callback_line(lines: Dict[str, str], language: str, **words: str) -> str:
+    """Return one of the callback lines in the call's language, with its words filled in."""
+    return (lines.get(language) or lines["en-IN"]).format(**words)
 
 
 def is_check_in(text: str) -> bool:
