@@ -18,6 +18,7 @@ from voice_agent.shared.models import (
     CallSession,
     CallStatus,
     Message,
+    PartialTranscript,
     Role,
     SessionResult,
     SpeechStarted,
@@ -27,7 +28,7 @@ from voice_agent.shared.pronunciation import for_speech
 from voice_agent.shared.streaming import SentenceBuffer, segmenter
 from voice_agent.shared.usage import current_usage
 
-InputEvent = Optional[Union[CallerInput, SpeechStarted]]
+InputEvent = Optional[Union[CallerInput, SpeechStarted, PartialTranscript]]
 _LOG = logging.getLogger(__name__)
 
 
@@ -427,8 +428,9 @@ class Orchestrator:
         exhausted = False
         turns = 0
         # The silence the check-ins listen for: nothing from the caller and nothing
-        # playing since `quiet_since`. A speech onset with no transcript holds them off,
-        # but only for a few windows, since an onset that never becomes words was noise.
+        # playing since `quiet_since`. Every partial transcript moves it, so a caller
+        # still talking is never asked whether they are there. A speech onset with no
+        # words holds them off only for a few windows, since that onset was noise.
         idle = self._settings.idle_prompt_seconds
         quiet_since = monotonic()
         caller_speaking = False
@@ -496,6 +498,11 @@ class Orchestrator:
                             await asyncio.gather(reply, return_exceptions=True)
                             reply = None
                             session.interrupted_turns += 1
+                    elif isinstance(incoming, PartialTranscript):
+                        # Words still arriving: the caller is mid-sentence, so the
+                        # silence a check-in waits for has not begun. Moving
+                        # `quiet_since` above is all it does; it is never a turn.
+                        pass
                     else:
                         caller_speaking = False
                         check_ins = 0

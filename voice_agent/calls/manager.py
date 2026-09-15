@@ -175,6 +175,7 @@ class CallManager(ABC):
             promise_to_pay=session.conversation.confirmed_promise,
             case_id=request.case_id,
             tool_calls=tuple(session.conversation.tool_audit),
+            callback_at=session.conversation.callback_booked,
         )
         usage.interrupted_turns = session.interrupted_turns
         usage.finish(outcome.status.value, outcome.disposition, error_code or "")
