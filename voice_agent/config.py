@@ -74,7 +74,7 @@ class Settings:
     # out flat on a live Tamil call - at the cost of emphasis on a rupee figure
     # varying more from one reading to the next.
     tts_pace: float = 1
-    tts_temperature: float = 0.8
+    tts_temperature: float = 0.6
     # Sarvam's own voice-agent guidance: 30 is the floor and the fastest first byte,
     # and 150 keeps a barge-in from having to wait out a long server-side chunk.
     tts_min_buffer_size: int = 30
