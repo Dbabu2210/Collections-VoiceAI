@@ -34,10 +34,24 @@ _PATTERNS: Dict[Topic, str] = {
     Topic.SETTLEMENT: r"\b(settlement|principal (amount|only)|waive|waiver)\b",
     Topic.COURT_CASE: r"\b(court|lawyer|legal case|litigation)\b",
     Topic.HARDSHIP: r"\b(cannot afford|can't afford|lost my job|hospital|no money|distress)\b",
-    Topic.REFUSAL: r"\b(don'?t care|do not care|won'?t pay|will not pay|not interested)\b",
+    # "Can't pay" is said far more often than "won't pay", and means the same to the call.
+    Topic.REFUSAL: (
+        r"\b(don'?t care|do not care|won'?t pay|will not pay|not interested"
+        r"|(can'?t|cannot|unable to|not able to|won'?t be able to|not be able to) pay"
+        r"|(don'?t|do not) think i('ll| will) be able to pay)\b"
+    ),
     Topic.CREDIT_CONCERN: r"\b(cibil|credit score|credit report)\b",
     Topic.PAYMENT_METHOD: r"\b(how (did|can|do|should).*pay|payment method|upi|neft|cash payment)\b",
-    Topic.ABUSE: r"\b(fuck|idiot|stupid|shut up)\b",
+    # Insults and profanity, never a customer who is only curt: that is FRUSTRATION, and
+    # hanging up on somebody fed up is worse than missing one insult. "stupid" counts
+    # only when it is aimed, since "I was stupid to take this card" is not abuse. The
+    # short Tamil words must not run on into a longer one: "போடா" is an insult,
+    # "போடாதீங்க" is "don't put".
+    Topic.ABUSE: (
+        r"\b(fuck\w*|idiots?|you(?:'re| are)? stupid|stupid (?:fellow|fellows|people|bank)"
+        r"|shut up|bastards?|bloody|rascals?|get lost|go to hell|bitch)\b"
+        r"|(?:போடா|போடி|போய்யா|நாயே|லூசு)(?![஀-௿])"
+    ),
     Topic.SARCASM: r"\b(yeah right|very funny|oh great|what a genius)\b",
     Topic.PROMISE_TO_PAY: r"\b(i will pay|i'll pay|promise to pay)\b|பணம் கட்டுகிறேன்|செலுத்துகிறேன்|பணம் செலுத்துவேன்",
     # Deferral, not refusal: the customer is not saying no, only not now. Kept
@@ -77,6 +91,20 @@ _PATTERNS: Dict[Topic, str] = {
         r"that(\'s| is) not me|this is not me|i am not (that|him|her)|"
         r"you(\'ve| have)? called the wrong|dialled the wrong|dialed the wrong)\b"
     ),
+    # Somebody answering for the customer. Their own relatives are ordinary conversation
+    # - "my wife is in hospital" is a hardship - so a relation counts only when it is the
+    # customer's: "I'm his wife", "Dayal-oda பொண்டாட்டி", "அவரோட மனைவி". The recognizer
+    # wrote the recorded call's "பொண்டாட்டி" as "பொண்டாடி", so both spellings match.
+    Topic.THIRD_PARTY: (
+        r"\b(i'?m|i am|this is|it'?s) (his|her) "
+        r"(wife|husband|son|daughter|mother|mom|father|dad|brother|sister)\b"
+        r"|\bon (his|her) behalf\b|\bspeaking (for|on behalf of) (him|her)\b"
+        r"|\b(he|she)(\'s| is) (not (here|home|at home|around|available|in)|out)\b"
+        r"|(?:அவரோட|அவருடைய|அவங்களோட|அவங்க|அவனோட|ஓட|oda)\s*"
+        r"(?:பொண்டா(?:ட்)?டி|மனைவி|வீட்டுக்கார|கணவர்|wife|husband|பையன்|பொண்ணு|மகன்|மகள்|அம்மா|அப்பா)"
+        r"|அவ(?:ரு|ர்|ங்க) (?:இங்க |வீட்ல |வீட்டுல )?இல்ல(?!ா)|வீட்ல இல்ல|வீட்டுல இல்ல"
+        r"|வெளிய போயிருக்க"
+    ),
     # A question aimed at the agent. Broad on purpose: the cost of reading a
     # statement as a question is one turn spent answering something, and the cost of
     # missing one is a customer asking three times and being pushed for money
@@ -85,6 +113,10 @@ _PATTERNS: Dict[Topic, str] = {
     Topic.CUSTOMER_QUESTION: (
         r"\?|\b(what|why|how|when|which|who|where|can you|could you|will you|"
         r"would you|do you|are you|is it|is this|tell me)\b"
+        # "இருக்கா" asks whether something is there; "இருக்காங்க", "இருக்காரு" say that it
+        # is. A recorded call's "call பண்ணி பேசிட்டு இருக்காங்க" - they keep calling - was
+        # answered as a question.
+        r"|இருக்கா(?!ங்க(?!ளா|ளோ)|ரு|ர்|ன்|ள்|து)"
     ),
     # Not about this account at all. Deliberately narrow: a customer doing sums about
     # their own payment is on topic, and only a bare expression or a general-knowledge
@@ -102,7 +134,25 @@ _PATTERNS: Dict[Topic, str] = {
 # be answered with their statement figures.
 _SHORTHAND = re.compile(r"\b(?:MAD|POS|TOS|TOD)\b")
 _STOP = re.compile(
-    r"\b(stop calling|end (this|the) call|leave me alone|do not call|don't call|goodbye)\b", re.I
+    r"\b(stop calling|end (this|the) call|leave me alone|do not call|don't call|goodbye"
+    r"|hang up|cut the call|put the phone down)\b",
+    re.I,
+)
+# The Tamil ways of saying it, English words and all. "Phone வைங்க sir" - put the phone
+# down - was said twice on a recorded call, and the agent asked for a part payment after
+# both. Matched against the lowered text, because the recognizer capitalizes "Phone".
+_TAMIL_STOP = (
+    "அழைக்க வேண்டாம்",
+    "அழைப்பை முடி",
+    "phone வைங்க",
+    "phone-அ வைங்க",
+    "phone வச்சிடுங்க",
+    "போனை வைங்க",
+    "போன் வைங்க",
+    "போனை வச்சிடுங்க",
+    "cut பண்ணுங்க",
+    "cut பண்ணிடுங்க",
+    "call cut",
 )
 
 
@@ -161,6 +211,20 @@ _IN_DAYS = re.compile(
     r"|(\d{1,2})\s*நாள(?![^.]{0,8}முன்)",
     re.I,
 )
+# A count of months: "1 month ஆகும்", "ஒரு மாசம்", "two months". A recorded call's "எனக்கு
+# ஒரு 1 month ஆகும் சார் கட்டுறதுக்கு" matched nothing, and a customer who had told the
+# bank the same thing four times was hung up on. A month gone by - "3 months ago",
+# "ரெண்டு மாசம் ஆச்சு", "four months past due", "3 மாசமா" - or a rate - "once a month" -
+# is not a date. "next month" has no count and stays unparsed.
+_MONTH_COUNTS = {"ஒரு": 1, "ஒன்னு": 1, "ரெண்டு": 2, "இரண்டு": 2, "மூணு": 3, "மூன்று": 3}
+_IN_MONTHS = re.compile(
+    r"(?<!once )(?<!per )(?<!every )(?<!each )(?<!for )(?<!since )(?<!last )(?<!past )"
+    r"(?<![\w஀-௿])(\d{1,2}|ஒரு|ஒன்னு|ரெண்டு|இரண்டு|மூணு|மூன்று)\s*"
+    r"(?:months?\b|மாச(?!மா)|மாத(?!மா))"
+    r"(?![^.,]{0,12}(?:\b(?:ago|back|before|past|overdue|pending|late|old)\b"
+    r"|முன்|ஆச்சு|ஆயிடுச்சு|ஆகிடுச்சு|ஆகுது))",
+    re.I,
+)
 # "By month end" is the date collections customers name most often, in either
 # language. Only this month's: "next month end" stays unparsed, because the agent
 # asking them to pin that one down is better than recording the wrong month.
@@ -172,8 +236,8 @@ _MONTH_END = re.compile(
 _IN_WEEKS = re.compile(r"\b(?:in\s+)?(\d{1,2})?\s*weeks?\b|(\d{1,2})?\s*வாரம", re.I)
 # English number words in a span, as digits before the span patterns run. "give me
 # another three four days" was said on a live call and matched nothing, so the agent
-# closed the call instead of reading back four days. Only a word right before day or
-# week is touched, and only in the date's own copy of the text, so an amount such as
+# closed the call instead of reading back four days. Only a word right before day, week or
+# month is touched, and only in the date's own copy of the text, so an amount such as
 # "ten thousand" is never read as anything else.
 _SPAN_WORDS = {
     word: number
@@ -185,9 +249,25 @@ _SPAN_WORD = "|".join(sorted(map(re.escape, _SPAN_WORDS), key=len, reverse=True)
 _SPAN_NUMBER = re.compile(
     r"\b(" + _SPAN_WORD + r")\b"
     r"(?=(?:\s*(?:-|to|or)?\s*(?:\d{1,2}|" + _SPAN_WORD + r")\b)?"
-    r"\s+(?:more\s+|extra\s+)?(?:days?|weeks?)\b)",
+    r"\s+(?:more\s+|extra\s+)?(?:days?|weeks?|months?)\b)",
     re.I,
 )
+# A weekday by name, in either language: "call me Monday", "வெள்ளிக்கிழமை கட்டுறேன்". A
+# live call heard "12:30 மாதிரி Monday" and nothing here read a day in it. The bare
+# Tamil stems that are also other words - "வெள்ளி" is silver, "சனியன்" an insult - only
+# count when no Tamil letter follows.
+_WEEKDAY_NAMES = (
+    r"\bmonday\b|திங்கள்|திங்கக்கிழமை|திங்கட்கிழமை",
+    r"\btuesday\b|செவ்வாய்|செவ்வாக்கிழமை",
+    r"\bwednesday\b|புதன்",
+    r"\bthursday\b|வியாழன்|வியாழக்கிழமை",
+    r"\bfriday\b|வெள்ளிக்கிழமை|வெள்ளி(?![஀-௿])",
+    r"\bsaturday\b|சனிக்கிழமை|சனி(?![஀-௿])",
+    r"\bsunday\b|ஞாயிறு|ஞாயிற்றுக்கிழமை|ஞாயித்துக்கிழமை",
+)
+_WEEKDAYS = tuple(re.compile(pattern, re.I) for pattern in _WEEKDAY_NAMES)
+# "next Monday", "அடுத்த வாரம் திங்கள்", "அடுத்த திங்கள்": the Monday of next week.
+_NEXT_WEEK = re.compile(r"\bnext\s+(?:week\s+)?\w+day\b|அடுத்த\s+(?:வாரம்\s+)?", re.I)
 _DAY_OF_MONTH = re.compile(r"\b(?:on\s+(?:the\s+)?)?(\d{1,2})(?:st|nd|rd|th)\b", re.I)
 _ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
 _DMY_DATE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
@@ -233,8 +313,91 @@ def _span_digits(text: str) -> str:
     )
 
 
+def _weekday(text: str, today: date) -> Optional[date]:
+    """Return the date of a weekday named in the text, the first one said if several.
+
+    A weekday on its own is its next occurrence, and today's own name means a week from
+    today: somebody who says "Monday" on a Monday is not asking for today. Said as "next
+    Monday" or "அடுத்த வாரம் திங்கள்", it is that day in next week.
+    """
+    found = [
+        (match.start(), number)
+        for number, pattern in enumerate(_WEEKDAYS)
+        for match in [pattern.search(text)]
+        if match is not None
+    ]
+    if not found:
+        return None
+    position, number = min(found)
+    if _NEXT_WEEK.search(text[max(0, position - 20) : position + 12]):
+        return today + timedelta(days=7 - today.weekday() + number)
+    return today + timedelta(days=(number - today.weekday()) % 7 or 7)
+
+
+# The unit that makes a pair of figures such as "1-2" or "3-4" a span rather than a date.
+_SPAN_UNIT = re.compile(
+    r"\s*(?:days?|weeks?|months?|hours?|hrs?|mins?|minutes?|நாள|வார|மாச|மாத|மணி|நிமிஷ|நிமிட)",
+    re.I,
+)
+# A month by name with its day beside it: "September 18", "18th Sept", "செப்டம்பர் 18".
+# The day is required, so the "may" in "maybe" or "you may" is never a month. A recorded
+# call heard "இன்னைக்கு தேதி வந்து September 14" and nothing here read a date in it.
+_MONTH_NAMES = (
+    r"jan(?:uary)?|ஜனவரி",
+    r"feb(?:ruary)?|பிப்ரவரி",
+    r"mar(?:ch)?|மார்ச்",
+    r"apr(?:il)?|ஏப்ரல்",
+    r"may|மே",
+    r"june?|ஜூன்",
+    r"july?|ஜூலை",
+    r"aug(?:ust)?|ஆகஸ்ட்",
+    r"sep(?:t(?:ember)?)?|செப்டம்பர்",
+    r"oct(?:ober)?|அக்டோபர்",
+    r"nov(?:ember)?|நவம்பர்",
+    r"dec(?:ember)?|டிசம்பர்",
+)
+_MONTH = "|".join(
+    "(?P<m" + str(number) + ">" + name + ")" for number, name in enumerate(_MONTH_NAMES, 1)
+)
+_MONTH_DAY = re.compile(
+    r"(?<![\w஀-௿])(?:" + _MONTH + r")\.?,?\s*(?P<day>\d{1,2})(?:st|nd|rd|th)?(?!\d|[:.]\d)",
+    re.I,
+)
+_DAY_MONTH = re.compile(
+    r"(?<![\w.:])(?P<day>\d{1,2})(?:st|nd|rd|th)?\s*(?:of\s+)?(?:" + _MONTH + r")"
+    r"(?![a-z஀-௿])(?!\s+be\b)",
+    re.I,
+)
+
+
+def _dated(day: int, month: int, year: Optional[int], today: date) -> Optional[date]:
+    """Return a stated day and month as a date, or None when no such day lies ahead.
+
+    Said without a year, a date already gone is not one anybody is proposing: "September
+    14" on the fifteenth was a caller correcting today's date, and a recorded call that
+    read "1-2" as the first of February offered a Monday seven months in the past.
+    """
+    try:
+        stated = date(year or today.year, month, day)
+    except ValueError:
+        return None
+    return None if year is None and stated < today else stated
+
+
+def _months_after(today: date, count: int) -> date:
+    """Return the same day `count` months on, or that month's last day when it is shorter."""
+    index = today.month - 1 + count
+    year, month = today.year + index // 12, index % 12 + 1
+    following = date(year + month // 12, month % 12 + 1, 1)
+    return date(year, month, min(today.day, (following - timedelta(days=1)).day))
+
+
 def _proposed_date(text: str, today: date) -> Tuple[Optional[date], Optional[Tuple[int, str]]]:
-    """Resolve an explicitly stated payment date, and the span it was said as, if any.
+    """Resolve an explicitly stated date, and the span it was said as, if any.
+
+    One parser for both kinds of date a call hears - the day they will pay, and the day
+    to call them back - so "call me Monday" and "I'll pay Monday" cannot resolve to two
+    different Mondays.
 
     The span - (10, "day") for "10 நாள்", (1, "week") for "1 week" - comes back with
     the date so the read-back can say both. A live call read back only the date,
@@ -247,20 +410,32 @@ def _proposed_date(text: str, today: date) -> Tuple[Optional[date], Optional[Tup
         except ValueError:
             return None, None
     dmy = _DMY_DATE.search(text)
-    # "3-4 days" is a span of days, not the third of April.
-    if dmy and not re.match(r"\s*(?:days?|weeks?|நாள|வாரம)", text[dmy.end() :], re.I):
-        year = int(dmy.group(3) or today.year)
-        try:
-            day_month = (int(dmy.group(2)), int(dmy.group(1)))
-            return date(year + 2000 if year < 100 else year, *day_month), None
-        except ValueError:
-            return None, None
+    # "3-4 days" is a span of days, not the third of April, and "1-2 மணி நேரம்" is an
+    # hour or two, not the first of February: a recorded call answered that with "Sunday
+    # அன்னைக்கு நாங்க call பண்ண மாட்டோம். Monday, February second".
+    if dmy and not _SPAN_UNIT.match(text[dmy.end() :]):
+        year = int(dmy.group(3)) if dmy.group(3) else None
+        if year is not None and year < 100:
+            year += 2000
+        return _dated(int(dmy.group(1)), int(dmy.group(2)), year, today), None
+    named = _MONTH_DAY.search(text) or _DAY_MONTH.search(text)
+    if named:
+        month = next(
+            int(group[1:]) for group, value in named.groupdict().items() if value and group != "day"
+        )
+        return _dated(int(named.group("day")), month, None, today), None
     spans = _span_digits(text)
     # Before the single-word map: "10 நாளைக்குள்ள" is ten days away, not tomorrow.
     days = _IN_DAYS.search(spans)
     if days:
         count = int(next(value for value in days.groups() if value))
         return today + timedelta(days=count), (count, "day") if count else None
+    months = _IN_MONTHS.search(spans)
+    if months:
+        token = months.group(1)
+        count = int(token) if token.isdigit() else _MONTH_COUNTS[token]
+        if 1 <= count <= 12:
+            return _months_after(today, count), (count, "month")
     if _MONTH_END.search(text):
         # The last day of this month, computed rather than assumed to be a thirty-first.
         first_of_next = date(today.year + today.month // 12, today.month % 12 + 1, 1)
@@ -269,6 +444,10 @@ def _proposed_date(text: str, today: date) -> Tuple[Optional[date], Optional[Tup
     for phrase, offset in sorted(_RELATIVE_DAYS.items(), key=lambda item: -len(item[0])):
         if phrase in lowered:
             return today + timedelta(days=offset), None
+    # Before "next week", so "அடுத்த வாரம் திங்கள்" is that Monday and not a week today.
+    named = _weekday(text, today)
+    if named is not None:
+        return named, None
     if re.search(r"\bnext week\b|அடுத்த வாரம", text, re.I):
         return today + timedelta(days=7), (1, "week")
     weeks = _IN_WEEKS.search(spans)
@@ -300,6 +479,128 @@ def presence_only(text: str) -> bool:
     words = [word.strip(".,!?…'\"").lower() for word in text.split()]
     return bool(words) and all(word in _PRESENCE for word in words)
 
+
+# A turn that opens on "no". Said in answer to "am I speaking to Shankar?" it means the
+# person on the line is not him, whatever comes after it. Tamil vowel signs are not word
+# characters to `re`, so "இல்லாம" is kept from matching by the range, not by \w.
+_DENIAL = re.compile(
+    r"^\W*(?:no|nope|nah|இல்லீங்க|இல்லங்க|இல்லை|இல்ல)(?![\w஀-௿])", re.I
+)
+# Somebody going to fetch the customer: "ஒரு நிமிஷம் இருங்க", "குடுக்கறேன்", "hold on".
+_HANDOVER = re.compile(
+    r"\b(one (minute|min|second|sec)|hold on|wait|let me (call|get) (him|her)"
+    r"|(he|she)(\'s| is) coming)\b"
+    r"|குடுக்கற|குடுக்குற|கொடுக்கற|கொடுக்கிற|இருங்க|ஒரு நிமிஷ|ஒரு நிமிட|கூப்பிடுற|கூப்பிடறேன்"
+    r"|வர்றா(?:ரு|ங்க)",
+    re.I,
+)
+# Agreeing to the whole balance, said without a figure: "full-ஆ கட்டுறேன்".
+_FULL = re.compile(
+    r"\bfull\b|\b(entire|whole) (amount|balance)\b|முழுசா|முழு amount|முழுவதும்|மொத்தமா", re.I
+)
+# Keeping to the amount already offered, once asked for the whole balance.
+_HOLDS = re.compile(
+    r"\b(only|that'?s all|not possible|no|can'?t|cannot)\b|தான்|முடியாது|முடியல", re.I
+)
+# A turn about being called: "நாளைக்கு call பண்ணுங்க", "call me Monday".
+_CALL = re.compile(r"\bcall\b|கூப்பிடு|கால் பண்ண", re.I)
+# Calls already made, told as a complaint: "call பண்ணி call பண்ணி பேசிட்டு இருக்காங்க",
+# "call பண்ணிட்டாங்க". A call that already happened is never a request to be called, and
+# left in, that recorded turn's "1 month" would have been read as the day to call back.
+_CALLED = re.compile(
+    r"call\s*பண்ணி\s*call\s*பண்ணி|call\s*பண்ணிட்ட\S*|call\s*பண்ணிக்கிட்டே\S*"
+    r"|call\s*பண்ணினாங்க|call\s*பண்ணாங்க",
+    re.I,
+)
+# "interest-அ கழிச்சா" takes a part off; "10 நாள் கழிச்சு" is ten days from now. A live
+# call's "ஒரு 10 நாள் கழிச்சு கூப்பிடுங்க" was answered as a question about the remainder.
+_SUBTRACTED = re.compile(r"கழிச்ச")
+_TIME_PASSING = re.compile(
+    r"(?:நாள்|நாள|வாரம்|வார|மாசம்|மாச|மாதம்|மணி நேர|hours?|days?|weeks?|months?)\S*\s*கழிச்ச",
+    re.I,
+)
+
+
+def declines_identity(text: str) -> bool:
+    """Return whether the turn opens with "no" - "இல்ல sir" - rather than a yes."""
+    return bool(_DENIAL.search(text))
+
+
+def handing_over(text: str) -> bool:
+    """Return whether somebody answering for the customer is going to fetch them."""
+    return bool(_HANDOVER.search(text))
+
+
+def offers_full(text: str) -> bool:
+    """Return whether the turn agrees to pay the whole balance, and does not refuse it."""
+    declines = bool(_DECLINE.search(text)) or any(term in text for term in _TAMIL_DECLINE)
+    return bool(_FULL.search(text)) and not declines
+
+
+def holds_offer(text: str) -> bool:
+    """Return whether the turn keeps to an earlier offer: "அவ்வளவு தான்", "only that"."""
+    return bool(_HOLDS.search(text))
+
+
+# Agreeing with the verb rather than with a yes: "பண்ணலாம்" - we can do that - is how a
+# recorded call's caller agreed to a callback read-back, twice, and was heard as saying
+# neither. The question back, "பண்ணலாமா?", does not contain it.
+_TAMIL_AGREE = ("பண்ணலாம்", "கூப்பிடலாம்", "கண்டிப்பா", "தாராளமா")
+
+
+def affirms(text: str) -> bool:
+    """Return whether the turn says yes - "ஆமா, முடியும்", "yes I can" - and refuses nothing."""
+    declines = bool(_DECLINE.search(text)) or any(term in text for term in _TAMIL_DECLINE)
+    yes = bool(_CONFIRM.search(text)) or any(
+        term in text for term in (*_TAMIL_CONFIRM, *_TAMIL_AGREE, "முடியும்")
+    )
+    return yes and not declines
+
+
+def mentions_a_call(text: str) -> bool:
+    """Return whether the turn talks about being called, which makes its date a callback."""
+    return bool(_CALL.search(_CALLED.sub(" ", text)))
+
+
+def mentions_paying(text: str) -> bool:
+    """Return whether the turn talks about paying, which makes its date a payment date."""
+    return bool(_PAYS.search(text))
+
+
+# Asking for time to pay: "give me some time", "time வேணும்", "கொஞ்சம் arrange பண்ணனும்".
+# A recorded call's "நான் கொஞ்சம் arrange பண்ணனும் … call back பண்றீங்களா" matched no topic.
+_MORE_TIME = re.compile(
+    r"\b(?:more|some|little)\s+(?:more\s+)?time\b|\bgive\s+me\s+(?:a\s+)?(?:few\s+days|time)\b"
+    r"|\bneed\s+(?:to\s+arrange|time)\b"
+    r"|(?:time|டைம்)\s*(?:வேணும்|வேண்டும்|குடுங்க|கொடுங்க|ஆகும்)|அவகாசம்"
+    r"|(?:arrange|ஏற்பாடு)\s*பண்ண(?:னும்|ணும்|வேண்டும்)",
+    re.I,
+)
+# Meaning to pay, if not yet: "after my salary", "காசு arrange பண்ணனும்", or any word for
+# paying. A turn that refuses is told apart by its topic, since "கட்ட முடியாது" says கட்ட too.
+_MEANS_TO_PAY = re.compile(r"\barrang\w*|\bsalary\b|\bmanage\b|ஏற்பாடு|சம்பள", re.I)
+
+
+def asks_for_time(text: str) -> bool:
+    """Return whether the turn asks for more time to pay: "give me some time", "time வேணும்"."""
+    return bool(_MORE_TIME.search(text))
+
+
+def means_to_pay(text: str) -> bool:
+    """Return whether the turn says they intend to pay: "I'll arrange it", "கட்டுறேன்"."""
+    return bool(_PAYS.search(text) or _MEANS_TO_PAY.search(text))
+
+
+def stated_day(text: str, today: date) -> Optional[date]:
+    """Return the day the turn names, resolved the way a payment date is, if it names one."""
+    return _proposed_date(text, today)[0]
+
+
+def filler_only(text: str) -> bool:
+    """Return whether the turn is nothing but a filler: "Okay", "So", "சரி"."""
+    return _filler_only(text)
+
+
 def local_signals(
     text: str, today: Optional[date] = None, awaiting_readback: bool = False
 ) -> Assessment:
@@ -316,13 +617,40 @@ def local_signals(
         Topic.COURT_CASE: ("நீதிமன்ற", "வழக்கு"),
         Topic.SETTLEMENT: ("அசல் தொகை", "செட்டில்மென்ட்"),
         Topic.GOVERNMENT_COMPLAINT: ("அரசாங்க",),
-        Topic.REFUSAL: ("அக்கறை இல்லை", "கவலை இல்லை", "கட்ட முடியாது", "விருப்பம் இல்லை"),
+        Topic.REFUSAL: (
+            "அக்கறை இல்லை",
+            "கவலை இல்லை",
+            "கட்ட முடியாது",
+            "விருப்பம் இல்லை",
+            "கட்ட முடியல",
+            "கட்ட மாட்டேன்",
+            "pay பண்ண முடியாது",
+            "pay பண்ண முடியல",
+            "கட்ட வழி இல்ல",
+        ),
         Topic.CREDIT_CONCERN: ("சிபில்", "கடன் மதிப்பெண்"),
         Topic.HARDSHIP: ("பணம் இல்லை", "வேலை போய்விட்டது", "மன உளைச்சல்"),
         Topic.PAYMENT_METHOD: ("எப்படி செலுத்த", "எப்படி கட்ட"),
         Topic.RETURNED_PAYMENT: ("பணம் திரும்ப", "பரிவர்த்தனை தோல்வி"),
         Topic.TRANSACTION: ("பரிவர்த்தனை",),
-        Topic.ABUSE: ("முட்டாள்",),
+        Topic.ABUSE: (
+            "முட்டாள்",
+            "பைத்தியக்கார",
+            "நாய்ங்க",
+            "பொறுக்கி",
+            "பொறம்போக்கு",
+            "வாய மூடு",
+            "வாயை மூடு",
+            "அறிவு இல்ல",
+            "அறிவில்ல",
+            "மூதேவி",
+            "சனியன்",
+            "தேவடியா",
+            "ஓத்த",
+            "ஓம்மால",
+            "ங்கொம்மா",
+            "புண்டை",
+        ),
         Topic.DELAY_REQUEST: (
             "இப்போது இல்லை",
             "இப்ப முடியாது",
@@ -369,7 +697,6 @@ def local_signals(
         Topic.REMAINDER_QUERY: (
             "cut பண்ண",
             "குறைச்ச",
-            "கழிச்ச",
             "போக மீதி",
             "மீதி எவ்வள",
             "மீதி எவ்ள",
@@ -400,7 +727,6 @@ def local_signals(
             "யாரு",
             "எது",
             "முடியுமா",
-            "இருக்கா",
             "சொல்ல முடியுமா",
             "சொல்லுங்களேன்",
         ),
@@ -408,12 +734,15 @@ def local_signals(
     topics.extend(
         topic for topic, terms in tamil_topics.items() if any(term in text for term in terms)
     )
+    if _SUBTRACTED.search(text) and not _TIME_PASSING.search(text):
+        topics.append(Topic.REMAINDER_QUERY)
     if _SHORTHAND.search(text):
         topics.append(Topic.BALANCE_QUERY)
     # One implementation of "say it in English", shared with the transport-side
     # decision in shared/language.py. Two copies is how they came to disagree.
     language = requested_language(text)
-    stop = bool(_STOP.search(text)) or any(term in text for term in ("அழைக்க வேண்டாம்", "அழைப்பை முடி"))
+    lowered = text.lower()
+    stop = bool(_STOP.search(text)) or any(term in lowered for term in _TAMIL_STOP)
     declines = bool(_DECLINE.search(text)) or any(term in text for term in _TAMIL_DECLINE)
     # A bare affirmation only means "confirmed" when the assistant just read the
     # amount and date back. PromisePolicy re-validates both against evidence anyway.
