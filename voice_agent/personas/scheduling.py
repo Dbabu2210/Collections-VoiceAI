@@ -1,4 +1,5 @@
-"""Call-time awareness: what day it is now, and when a callback may be placed.
+"""
+Call-time awareness: what day it is now, and when a callback may be placed.
 
 The agent has no clock unless one is given to it. Without this module a model asked
 "can you call me on Monday?" has no idea which date that is, and will happily agree to
@@ -15,6 +16,7 @@ Two things live here and nowhere else:
 
 Public holidays are not modelled. Only Saturday and Sunday are excluded, so a callback
 this module accepts may still land on a regional holiday.
+
 """
 
 from dataclasses import dataclass
@@ -22,7 +24,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from voice_agent.shared.numbers import spoken_date as month_and_day, spoken_time
+from voice_agent.shared.numbers import clock_words, spoken_date as month_and_day, spoken_time
 
 # The customer's wall clock, not the server's. Every date the agent says out loud and
 # every callback it books is resolved here.
@@ -77,6 +79,11 @@ def spoken_date(day: date) -> str:
     return _WEEKDAYS[day.weekday()] + day.strftime(", %d %B %Y").replace(" 0", " ")
 
 
+def weekday_name(day: date) -> str:
+    """Return the weekday's name as it is said: 'Saturday'."""
+    return _WEEKDAYS[day.weekday()]
+
+
 def spoken_day(day: date) -> str:
     """Return a date the way the agent should say it: 'Monday, September seventh'."""
     return _WEEKDAYS[day.weekday()] + ", " + month_and_day(day)
@@ -91,6 +98,26 @@ def day_with_words(day: date) -> str:
     beside them are what it says instead.
     """
     return spoken_date(day) + " (say: " + spoken_day(day) + ")"
+
+
+def tamil_time(moment: time) -> str:
+    """Return a time of day the way a Tamil call says it: 'சாயங்காலம் five o'clock-க்கு'.
+
+    The part of the day in Tamil and the clock in English words, which is how the
+    hour is said on a code-mixed call and how "காலைல eleven o'clock-ஆ" is already offered.
+    A whole hour carries "o'clock": a recorded call's "eleven-க்கு" and "eleven-க்கா" were
+    heard as "eleven ku" and "eleven ka", the suffix hanging off a bare number.
+    """
+    if moment.hour < 12:
+        part = "காலைல"
+    elif moment.hour < 16:
+        part = "மதியம்"
+    else:
+        part = "சாயங்காலம்"
+    said = clock_words(moment.hour, moment.minute)
+    if not moment.minute:
+        said += " o'clock"
+    return part + " " + said + "-க்கு"
 
 
 def time_with_words(moment: time) -> str:
