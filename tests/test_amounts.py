@@ -15,6 +15,7 @@ from voice_agent.personas.models import AccountEvidence, Guidance
 from voice_agent.personas.service import PersonaService
 from voice_agent.personas.spoken import (
     CHECK_INS,
+    CIBIL_REMINDER,
     NO_ANSWER_CLOSE,
     PROMISE_NOTED_CLOSE,
     WRONG_NUMBER_CLOSE,
@@ -134,11 +135,11 @@ class NumberWordsTests(unittest.TestCase):
     def test_clock_times_are_spoken_with_the_part_of_the_day(self) -> None:
         # "10.30" reached the voice on a live call and was heard as a decimal.
         for moment, expected in (
-            (time(10, 0), "ten in the morning"),
+            (time(10, 0), "ten o'clock in the morning"),
             (time(10, 5), "ten oh five in the morning"),
             (time(12, 0), "twelve noon"),
             (time(12, 30), "twelve thirty in the afternoon"),
-            (time(19, 0), "seven in the evening"),
+            (time(19, 0), "seven o'clock in the evening"),
             (time(20, 55), "eight fifty-five in the evening"),
             (time(23, 15), "eleven fifteen at night"),
         ):
@@ -209,24 +210,31 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
     def session(language: str = "en-IN") -> CallSession:
         return CallSession(CallRequest("call", "sample", "Test policy", language=language))
 
-    async def test_asking_the_balance_is_answered_with_all_three_figures(self) -> None:
+    async def test_asking_the_balance_is_answered_with_the_total_and_the_split_waits(
+        self,
+    ) -> None:
+        # Recorded calls read the principal and the interest out behind the balance every
+        # time it came up. The total is the answer; the split waits in the evidence for
+        # the customer who asks what it is made of.
         guidance = await self.say("How much do I owe in total?", self.session())
         block = guidance.full_prompt.split("## This turn")[1]
         turn, evidence = block.split("## Evidence")[0], block.split("## Evidence")[1]
-        # The words are what the model is told to say. The charges are the residual of
-        # the spoken total, not of the exact one: 21436 and 5087 are each correct to
-        # the rupee and add up to a rupee less than the 26524 the customer was just
-        # told they owe, and that missing rupee is what a customer actually checks.
+        self.assertIn("twenty-six thousand, five hundred and twenty-four rupees", turn)
+        self.assertNotIn("twenty-one thousand, four hundred and thirty-six rupees", turn)
+        self.assertIn("Do not add the principal and interest split", turn)
+        # The split is still given in words. The charges are the residual of the spoken
+        # total, not of the exact one: 21436 and 5087 are each correct to the rupee and
+        # add up to a rupee less than the 26524 the customer was just told they owe, and
+        # that missing rupee is what a customer actually checks. The exact figures are
+        # quoted behind them.
         for figure in (
-            "twenty-six thousand, five hundred and twenty-four rupees",
             "twenty-one thousand, four hundred and thirty-six rupees",
             "five thousand, eighty-eight rupees",
+            "26524.40",
+            "21436.88",
+            "5087.52",
         ):
-            self.assertIn(figure, turn)
-        # ...and the exact figures are still quoted as evidence behind them.
-        for figure in ("26524.40", "21436.88", "5087.52"):
             self.assertIn(figure, evidence)
-        self.assertIn("never change one", turn)
 
     def test_the_two_spoken_halves_always_add_up_to_the_spoken_total(self) -> None:
         # Every real row in the sample workbook, plus the paise combinations that
@@ -302,9 +310,15 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(guidance.spoken_override)
         self.assertIsNone(session.conversation.proposed_amount)
 
-    async def test_an_offer_is_answered_with_what_it_leaves(self) -> None:
-        guidance = await self.say("I can pay 5000 on 2026-12-01", self.session())
-        turn = guidance.full_prompt.split("## This turn")[1].split("## Evidence")[0]
+    async def test_a_part_offer_is_pushed_once_then_answered_with_what_it_leaves(self) -> None:
+        session = self.session()
+        pushed = await self.say("I can pay 5000 on 2026-12-01", session)
+        turn = pushed.full_prompt.split("## This turn")[1].split("## Evidence")[0]
+        self.assertIn("CIBIL score", turn)
+        self.assertIn("pay the full amount", turn)
+        self.assertNotIn("what that leaves", turn)
+        kept = await self.say("Only 5000, that's all I can do", session)
+        turn = kept.full_prompt.split("## This turn")[1].split("## Evidence")[0]
         self.assertIn("twenty-one thousand, five hundred and twenty-four rupees", turn)
         self.assertIn("do not work the subtraction out yourself", turn)
 
@@ -317,7 +331,12 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
             ("ta-IN", "அப்புறம் twenty-one thousand five hundred and twenty-four rupees"),
         ):
             with self.subTest(language=language):
-                guidance = await self.say("I can pay 5000 on 2026-12-01", self.session(language))
+                session = self.session(language)
+                # The first offer of part is pushed for the full amount; keeping to it is
+                # what gets it read back.
+                await self.say("I can pay 5000 on 2026-12-01", session)
+                keeps = "அவ்வளவு தான் முடியும்" if language == "ta-IN" else "No, that's all I can pay"
+                guidance = await self.say(keeps, session)
                 assert guidance.spoken_override is not None
                 self.assertTrue(guidance.spoken_override.startswith(expected))
                 # The question still comes last, so that is what they answer.
@@ -329,7 +348,9 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
         guidance = await self.say("I can pay 26524 on 2026-12-01", self.session())
         assert guidance.spoken_override is not None
         self.assertNotIn("would leave", guidance.spoken_override)
-        self.assertTrue(guidance.spoken_override.startswith("So that's"))
+        # December is months off, which is asking for time: the one CIBIL reminder goes first.
+        read_back = guidance.spoken_override.removeprefix(CIBIL_REMINDER["en-IN"] + " ")
+        self.assertTrue(read_back.startswith("So that's"))
 
 
 class PronunciationTests(unittest.TestCase):

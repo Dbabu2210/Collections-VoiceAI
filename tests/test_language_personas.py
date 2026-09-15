@@ -284,7 +284,8 @@ class PersonaTests(unittest.IsolatedAsyncioTestCase):
                 topics=[Topic.PROMISE_TO_PAY], proposed_amount=Decimal("500")
             )
             first = await self.service.guide(session)
-            self.assertIn("missing date", first.full_prompt)
+            # Five hundred of five thousand: the one push for the full amount comes first.
+            self.assertIn("pay the full amount", first.full_prompt)
             self.analyzer.assessment = Assessment(topics=[Topic.PROMISE_TO_PAY], proposed_date=due)
             second = await self.service.guide(session)
             self.assertTrue(second.requests_promise_confirmation)
@@ -310,6 +311,9 @@ class PersonaTests(unittest.IsolatedAsyncioTestCase):
         )
         session = self.session()
         await service.guide(session)
+        self.assertIsNone(session.conversation.pending_promise)
+        await self.service.guide(session)
+        # A part offer is pushed for the full amount once; said again, it is read back.
         self.assertIsNone(session.conversation.pending_promise)
         await self.service.guide(session)
         self.assertIsNotNone(session.conversation.pending_promise)
@@ -507,8 +511,9 @@ class LocalAnalyzerTests(unittest.IsolatedAsyncioTestCase):
             LocalTurnAnalyzer(),
             LocalEvidenceStore(
                 {
+                    # The whole balance, so the read-back comes without a push for more.
                     "sample": AccountEvidence(
-                        account_id="sample", dpd=60, outstanding_amount=Decimal("50000")
+                        account_id="sample", dpd=60, outstanding_amount=Decimal("5000")
                     )
                 }
             ),

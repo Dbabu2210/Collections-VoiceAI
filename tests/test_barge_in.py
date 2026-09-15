@@ -235,8 +235,40 @@ class RealtimeBargeInTriggerTests(unittest.IsolatedAsyncioTestCase):
         # Raw onset is suppressed; exactly one SpeechStarted from the first real partial.
         self.assertEqual(sum(isinstance(event, SpeechStarted) for event in out), 1)
         self.assertIsInstance(out[0], SpeechStarted)
-        self.assertEqual(out[1], final)
-        self.assertEqual(len(out), 2)
+        # The later partial goes through only to say the caller is still talking.
+        self.assertEqual(out[1], PartialTranscript("hello"))
+        self.assertEqual(out[2], final)
+        self.assertEqual(len(out), 3)
+
+    async def test_partials_after_the_barge_in_say_the_caller_is_still_talking(self) -> None:
+        final = CallerInput(text="I already told them")
+        out = await self._forward(
+            [
+                SpeechStarted(),
+                PartialTranscript("I"),  # below the threshold: neither signal
+                PartialTranscript("I already"),  # fires barge-in
+                PartialTranscript("I already told"),  # liveness
+                PartialTranscript("I already told them"),  # one is already waiting: dropped
+                final,
+            ]
+        )
+        self.assertEqual(
+            out, [SpeechStarted(), PartialTranscript("I already told"), final]
+        )
+
+    async def test_a_consumed_partial_lets_the_next_one_through(self) -> None:
+        transport = RealtimeMicrophoneTransport(None, None)  # type: ignore[arg-type]
+
+        class Paced:
+            async def events(self) -> AsyncIterator[object]:
+                yield PartialTranscript("hello")  # barge-in
+                yield PartialTranscript("hello there")  # liveness
+                await transport.receive()
+                await transport.receive()
+                yield PartialTranscript("hello there again")  # the queue is free again
+
+        await transport._receive(Paced())
+        self.assertEqual(transport._events.get_nowait(), PartialTranscript("hello there again"))
 
     async def test_short_partials_below_threshold_do_not_trigger(self) -> None:
         final = CallerInput(text="nope")
@@ -255,10 +287,11 @@ class RealtimeBargeInTriggerTests(unittest.IsolatedAsyncioTestCase):
             [SpeechStarted(), PartialTranscript("hello"), final],
             barge_in_on_partial=False,
         )
-        # Legacy behaviour: onset is forwarded, partials never are.
+        # Legacy behaviour: onset is forwarded, and partials only as a sign of speech.
         self.assertIsInstance(out[0], SpeechStarted)
-        self.assertEqual(out[1], final)
-        self.assertEqual(len(out), 2)
+        self.assertEqual(out[1], PartialTranscript("hello"))
+        self.assertEqual(out[2], final)
+        self.assertEqual(len(out), 3)
 
     async def test_rearm_only_after_a_final_chunk(self) -> None:
         chunk = CallerInput(text="hello", continues=True)

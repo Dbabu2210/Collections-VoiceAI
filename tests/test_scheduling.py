@@ -98,9 +98,9 @@ class CallbackParsingTests(unittest.TestCase):
 
     def test_a_refusal_gives_the_words_for_every_time_it_names(self) -> None:
         _, reason = parse_callback("2026-09-07T07:00", now=FRIDAY)
-        self.assertIn("07:00 (say: seven in the morning)", reason)
-        self.assertIn("10:00 (say: ten in the morning)", reason)
-        self.assertIn("19:00 (say: seven in the evening)", reason)
+        self.assertIn("07:00 (say: seven o'clock in the morning)", reason)
+        self.assertIn("10:00 (say: ten o'clock in the morning)", reason)
+        self.assertIn("19:00 (say: seven o'clock in the evening)", reason)
 
     def test_the_boundary_hours_are_open_at_the_start_and_shut_at_the_end(self) -> None:
         self.assertIsNotNone(parse_callback("2026-09-07T10:00", now=FRIDAY)[0])
@@ -133,9 +133,9 @@ class ClockPromptTests(unittest.TestCase):
         block = clock(MONDAY).describe()
         self.assertEqual(spoken_day(MONDAY.date()), "Monday, September seventh")
         self.assertIn("Monday, 7 September 2026 (say: Monday, September seventh)", block)
-        self.assertIn("11:00 (say: eleven in the morning)", block)
+        self.assertIn("11:00 (say: eleven o'clock in the morning)", block)
         self.assertIn("(say: " + spoken_time(BUSINESS_START) + ")", block)
-        self.assertIn("(say: seven in the evening)", block)
+        self.assertIn("(say: seven o'clock in the evening)", block)
         self.assertIn("Never say the digits", block)
 
     def test_the_block_always_carries_the_weekend_rule_and_a_time_question(self) -> None:
