@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Optional, Tuple
 
 from voice_agent.personas.amounts import breakdown, owed_instruction
+from voice_agent.personas.callbacks import ask as ask_for_callback, give_up as close_callback
 from voice_agent.personas.models import (
     AccountEvidence,
     Assessment,
@@ -29,6 +30,9 @@ from voice_agent.shared.numbers import (
 # and ends the call. Only that step ends it: a turn that is still asking the
 # customer something is never the turn to hang up on.
 MAX_PAYMENT_ASKS = 3
+
+# Said to the model in place of the CIBIL point, once the call has already made it.
+CIBIL_ALREADY_SAID = "Their CIBIL score has already come up on this call, so do not mention it again."
 
 
 def _address(evidence: AccountEvidence) -> str:
@@ -55,6 +59,11 @@ def _address(evidence: AccountEvidence) -> str:
     )
 
 
+def _span_words(span: Optional[Tuple[int, str]]) -> str:
+    """Return a span as it is said - "ten days", "one month" - or nothing for a named date."""
+    return (in_words(span[0]) + " " + span[1] + ("s" if span[0] != 1 else "")) if span else ""
+
+
 def _read_back(
     amount: Decimal, due: date, span: Optional[Tuple[int, str]], language: str
 ) -> str:
@@ -65,7 +74,7 @@ def _read_back(
     September twenty-fourth-க்குள்ள" - it is plainly their own date, worked out.
     """
     when = spoken_date(due)
-    said = (in_words(span[0]) + " " + span[1] + ("s" if span[0] != 1 else "")) if span else ""
+    said = _span_words(span)
     if language == "ta-IN":
         if said:
             return (
@@ -114,6 +123,7 @@ class PromisePolicy:
             Topic.ACCOUNT_MISMATCH,
             Topic.TRANSACTION,
             Topic.GOVERNMENT_COMPLAINT,
+            Topic.THIRD_PARTY,
         }
         if (
             state.collection_paused
@@ -219,6 +229,33 @@ class PromisePolicy:
                     else None
                 )
             amount, due = state.proposed_amount, state.proposed_date
+            offered = assessment.proposed_amount
+            balance = breakdown(evidence)
+            if (
+                offered is not None
+                and not state.full_amount_pushed
+                and balance is not None
+                and offered <= balance.outstanding
+                and balance.remaining_after(offered) >= 1
+            ):
+                # Once per call, before any read-back: see `_push_for_full`.
+                state.full_amount_pushed = True
+                state.awaiting_full_answer = True
+                state.pending_promise = None
+                return Guidance(self._push_for_full(evidence, state, offered, due, language))
+            if amount is None and due is not None:
+                # A date on its own - "ஒரு 1 month ஆகும்" - is half a promise. The other half
+                # is asked for against that date, said back with the span it was said as, so
+                # the customer hears their own month and not a date the agent picked.
+                said = _span_words(state.proposed_span)
+                return Guidance(
+                    "They said they can pay by "
+                    + spoken_date(due)
+                    + (" - in " + said + " -" if said else "")
+                    + " but not how much. Say that date back in those words and ask how much "
+                    "they can pay by then. Do not suggest an amount, and do not register a "
+                    "promise yet."
+                )
             if amount is None or due is None:
                 return Guidance(
                     "Ask for the missing "
@@ -243,7 +280,6 @@ class PromisePolicy:
                 state.asks_reset = True
             # What is left after the part payment, said before the question so the
             # customer confirms knowing it, and computed here rather than by the model.
-            balance = breakdown(evidence)
             remaining = balance.remaining_after(amount) if balance is not None else Decimal("0")
             prefix = ""
             # Under a rupee is noise: "that would leave zero point four zero rupees"
@@ -280,6 +316,50 @@ class PromisePolicy:
             return self._nudge(evidence, state, language)
         return None
 
+    @staticmethod
+    def _push_for_full(
+        evidence: AccountEvidence,
+        state: ConversationState,
+        offered: Decimal,
+        due: Optional[date],
+        language: str,
+    ) -> str:
+        """Return the one push for the whole balance that a part offer gets.
+
+        A recorded call answered "கட்ட முடியாது" with "பரவாயில்ல" - that's fine - and the
+        brief is the opposite: collect as much as the customer can pay. So a part offer
+        is not read back at once. The customer hears, once, that the account is already
+        overdue and that it is affecting their CIBIL score, and is asked whether they can
+        pay it in full. A customer who keeps to their amount is read that amount back on
+        the next turn: this asks for more, it never refuses what they offered.
+        """
+        period = ""
+        if evidence.dpd is not None and not state.dpd_stated:
+            state.dpd_stated = True
+            period = " for " + overdue_phrase(evidence.dpd)
+        # Once a call: a refusal or a request for more time may already have made the point.
+        cibil, guard = " and that this is affecting their CIBIL score,", ""
+        if state.cibil_stated:
+            cibil, guard = ",", " " + CIBIL_ALREADY_SAID
+        state.cibil_stated = True
+        fine = '"பரவாயில்ல"' if language == "ta-IN" else '"that\'s okay" or "no problem"'
+        return (
+            "They offered "
+            + rupees(offered)
+            + (" by " + spoken_date(due) if due is not None else "")
+            + ". Do not accept it yet, and never tell them that amount is fine - no "
+            + fine
+            + ". Say once, plainly, that the account is already overdue"
+            + period
+            + cibil
+            + " so paying the full amount is better for them. Then ask whether they can pay "
+            "the full amount"
+            + (" by that date" if due is not None else "")
+            + ". Do not repeat the balance figure, do not suggest a date, and never make it a "
+            "threat."
+            + guard
+        )
+
     def _nudge(
         self, evidence: AccountEvidence, state: ConversationState, language: str
     ) -> Guidance:
@@ -297,11 +377,12 @@ class PromisePolicy:
         then I will know. Asking somebody to name a payment against a number they have
         never been told is the question that cannot be answered.
 
-        Second, they have already declined to answer it once, so the turn stops asking
-        the same thing and gives them what they are still missing - how long this has
-        been outstanding, and how much if the first ask never got to say it - and then
-        a choice rather than the same open question. Third, it stops asking about
-        money at all.
+        Second, they have already declined to answer it once, so the turn gives them
+        what they are still missing - that the money is already overdue, and for how
+        long - and asks how much they can pay now, without saying a figure again: a
+        recorded call read the balance and its split out twice, and the customer heard
+        a list of numbers rather than a question. Third, it stops asking about money and
+        asks when a colleague may call back; the turn after that closes the call.
         """
         pending = state.pending_promise
         if pending is not None and state.promise_read_back and not state.readback_reminded:
@@ -312,12 +393,21 @@ class PromisePolicy:
         else:
             state.payment_asks += 1
             if state.payment_asks >= MAX_PAYMENT_ASKS:
+                state.disposition = "callback_requested"
+                if not state.callback_asks:
+                    # The call ends on a promise or on a callback somebody can place, so
+                    # before it closes it asks when a colleague may call, and the answer is
+                    # arranged in fixed lines by `callbacks.py`.
+                    return Guidance(
+                        "They have not committed to anything, so the call asks when a "
+                        "colleague may call them back.",
+                        spoken_override=ask_for_callback(state, language),
+                    )
                 return Guidance(
-                    "You have asked twice and they have not committed to anything, so stop "
-                    "asking. Do not mention the balance again and do not ask for an amount or a "
-                    "date. Say briefly that a colleague will call them back on a working day, "
-                    "thank them, and close.",
+                    "They have not committed to anything, and a callback was asked about "
+                    "already. The call closes without naming a day.",
                     terminal=True,
+                    spoken_override=close_callback(state, language),
                 )
         if pending is not None and state.promise_read_back:
             # Read back and not yet answered: "And I can then make a payment" is not a
@@ -329,6 +419,19 @@ class PromisePolicy:
                 + spoken_date(pending.due_date)
                 + " and they have not said yes or no. Ask them once, plainly, whether that "
                 "is right. Do not change the amount or the date, and do not suggest another."
+            )
+        if state.proposed_amount is not None and state.proposed_date is not None:
+            # Both are theirs, and the one push for the full amount has been made. They
+            # answered neither yes to it nor no, so it is put once more as a choice.
+            state.awaiting_full_answer = True
+            return Guidance(
+                "They offered "
+                + rupees(state.proposed_amount)
+                + " by "
+                + spoken_date(state.proposed_date)
+                + " and have not said whether they can pay the full amount by then. Ask "
+                "once which it will be, the full amount or their own amount by that date. "
+                "Do not repeat the balance, and do not suggest another date."
             )
         if state.proposed_amount is not None:
             # They named an amount and no date. Asking for their date is the next step;
@@ -355,21 +458,27 @@ class PromisePolicy:
                 + owed_instruction(balance, language)
                 + " Only then ask, once, how much of it they could pay."
             )
-        context = ""
-        if evidence.dpd is not None:
-            context = "the account is " + overdue_phrase(evidence.dpd) + " past due"
+        said = "it is already overdue"
+        if evidence.dpd is not None and not state.dpd_stated:
+            state.dpd_stated = True
+            said = "the account is already overdue for " + overdue_phrase(evidence.dpd)
+        figures = "Say no rupee figure. "
         if balance is not None and not state.amount_explained:
             state.amount_explained = True
-            context += (" with " if context else "there is ") + balance_phrase(
-                balance.outstanding, language
-            )
+            said += ", with " + balance_phrase(balance.outstanding, language)
+            figures = ""
+        example = (
+            '"ஏற்கனவே overdue ஆயிடுச்சு, இப்போ எவ்வளவு கட்ட முடியும்?"'
+            if language == "ta-IN"
+            else '"It\'s already overdue, so how much can you pay now?"'
+        )
         return Guidance(
-            "They have not named an amount. Do not ask the same question again - "
-            "asking it twice in the same words is what makes a call sound automated. "
+            "They have not named an amount. "
             + _address(evidence)
-            + "Say once that "
-            + (context or "this has been outstanding for a while")
-            + ", and then give them a choice instead of an open question: a part "
-            "payment of their own choosing, or a later date of their own choosing. Which of the "
-            "two suits them better is the only question in this turn."
+            + figures
+            + "Say plainly that "
+            + said
+            + ", and ask how much they can pay now, the way "
+            + example
+            + " says it. That is the only question in this turn."
         )
