@@ -14,6 +14,7 @@ import numpy as np
 if TYPE_CHECKING:
     import pyaudio
 
+from tools.demo.recorder import CallRecorder
 from voice_agent.shared.audio import from_wav
 from voice_agent.shared.models import Audio
 
@@ -160,11 +161,15 @@ class PyAudioDevice:
     """16 kHz mono duplex device. Opening it is a demo startup operation only."""
 
     def __init__(
-        self, input_device: Optional[int] = None, output_device: Optional[int] = None
+        self,
+        input_device: Optional[int] = None,
+        output_device: Optional[int] = None,
+        recorder: Optional[CallRecorder] = None,
     ) -> None:
-        """Remember selected hardware IDs without opening hardware or loading models."""
+        """Remember selected hardware IDs and any call recorder; opens no hardware or models."""
         self._input_device = input_device
         self._output_device = output_device
+        self._recorder = recorder
         self._capture: queue.Queue[bytes] = queue.Queue(maxsize=64)
         self._playback = PlaybackBuffer()
         self._failure: queue.Queue[str] = queue.Queue(maxsize=1)
@@ -223,7 +228,12 @@ class PyAudioDevice:
             except queue.Full:
                 pass
             return bytes(frame_count * 2), pyaudio.paAbort
-        return self._playback.read(frame_count * 2), pyaudio.paContinue
+        outgoing = self._playback.read(frame_count * 2)
+        if self._recorder is not None:
+            # The raw microphone, before any echo guard mutes it, beside exactly what the
+            # speaker is handed - the typing sound included.
+            self._recorder.capture(incoming, outgoing)
+        return outgoing, pyaudio.paContinue
 
     def _check(self) -> None:
         try:

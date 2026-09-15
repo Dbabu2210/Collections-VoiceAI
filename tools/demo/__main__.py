@@ -12,6 +12,7 @@ from uuid import uuid4
 from tools.demo.audio_device import typing_sound
 from tools.demo.evidence import load_axis_samples
 from tools.demo.realtime_transport import RealtimeMicrophoneTransport
+from tools.demo.recorder import CallRecorder
 from tools.demo.transport import MicrophoneTransport
 from voice_agent.config import Settings
 from voice_agent.personas.evidence import LocalEvidenceStore
@@ -98,6 +99,16 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument(
         "--output-dir", type=Path, default=Path("output/demo"), help="Local outcome JSON location"
     )
+    result.add_argument(
+        "--recording-dir",
+        type=Path,
+        default=Path("output/audio_files_output"),
+        help="Where the whole conversation is saved as a mono 16 kHz WAV, named like the "
+        "outcome JSON, to share with reviewers",
+    )
+    result.add_argument(
+        "--no-recording", action="store_true", help="Do not save the conversation's audio"
+    )
     return result
 
 
@@ -137,6 +148,11 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
         persona=args.persona,
         case_id=args.case_id,
     )
+    # The case prefix groups repeated attempts on one case in a directory listing; the
+    # call ID keeps each attempt's files distinct. The outcome JSON and the recording
+    # share the name, so each WAV can be matched to its transcript.
+    name = (_slug(request.case_id) + "-" if request.case_id else "") + request.call_id
+    recorder = None if args.no_recording else CallRecorder()
     try:
         runtime = AgentRuntime(settings, ephemeral=not args.durable, evidence=evidence)
         # Opened here rather than inside the manager because the microphone transport
@@ -158,6 +174,7 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         barge_in_min_partial_chars=settings.barge_in_min_partial_chars,
                         typing=typing,
                         typing_volume=args.typing_volume,
+                        recorder=recorder,
                     )
                 else:
                     transport = await MicrophoneTransport.open(
@@ -167,6 +184,7 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         echo_guard_seconds=echo_guard_seconds,
                         typing=typing,
                         typing_volume=args.typing_volume,
+                        recorder=recorder,
                     )
                 print(
                     "Preparing the greeting; microphone is active. "
@@ -192,9 +210,6 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                         raise
                     outcome = committed
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        # The case prefix groups repeated attempts on one case in a directory listing;
-        # the call ID keeps each attempt's file distinct.
-        name = (_slug(request.case_id) + "-" if request.case_id else "") + request.call_id
         destination = args.output_dir / (name + ".json")
         temporary = destination.with_suffix(".json.tmp")
         temporary.write_text(encode_outcome(outcome), encoding="utf-8")
@@ -217,6 +232,8 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
                 "INR by",
                 outcome.promise_to_pay.due_date,
             )
+        if outcome.callback_at:
+            print("Callback booked:", outcome.callback_at.strftime("%A %d %B %Y, %H:%M IST"))
         print("Local outcome:", destination)
         if not any(message.role is Role.ASSISTANT for message in outcome.messages):
             print(
@@ -226,8 +243,25 @@ async def run(args: argparse.Namespace, settings: Settings, evidence: LocalEvide
         if outcome.error_code and outcome.error_code != "cancelled":
             raise SystemExit("Call failed: " + outcome.error_code)
     finally:
-        if transport is not None:
-            await transport.close()
+        try:
+            if transport is not None:
+                await transport.close()
+        finally:
+            # After close, so the audio callback has stopped. A call that failed or was
+            # stopped with Ctrl-C is saved too: those are the ones most worth hearing.
+            if recorder is not None:
+                _save_recording(recorder, args.recording_dir / (name + ".wav"))
+
+
+def _save_recording(recorder: CallRecorder, destination: Path) -> None:
+    """Save the call's audio and say where; a failed write never hides the call's own error."""
+    try:
+        saved = recorder.save(destination)
+    except OSError as exc:
+        print("Recording not saved:", exc, flush=True)
+        return
+    if saved is not None:
+        print("Recording:", saved, "(%d:%02d)" % divmod(round(recorder.seconds), 60), flush=True)
 
 
 def main() -> None:
@@ -272,6 +306,13 @@ def main() -> None:
         "to Sarvam for recognition, turn assessment, replies, and speech. "
         "It uses API credits. Local evidence is a historical snapshot, not a live payment check."
     )
+    if not args.no_recording:
+        print(
+            "The whole conversation is recorded to a WAV under "
+            + str(args.recording_dir)
+            + ", including the customer's name and amounts as the agent says them. "
+            "Mind who you share it with."
+        )
     if args.durable:
         print("It will also connect to configured Redis/PostgreSQL and store the call outcome.")
     try:

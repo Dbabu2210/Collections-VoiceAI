@@ -13,6 +13,7 @@ import asyncio
 from typing import List, Optional, Union
 
 from tools.demo.audio_device import PyAudioDevice
+from tools.demo.recorder import CallRecorder
 from voice_agent.shared.models import Audio, CallerInput, PartialTranscript, SpeechStarted
 from voice_agent.shared.ports import StreamingSpeechRecognizer, TranscriptionStream
 
@@ -36,9 +37,11 @@ class RealtimeMicrophoneTransport:
         self._echo_guard_seconds = echo_guard_seconds
         self._barge_in_on_partial = barge_in_on_partial
         self._barge_in_min_partial_chars = barge_in_min_partial_chars
-        self._events: asyncio.Queue[Optional[Union[CallerInput, SpeechStarted, Exception]]] = (
-            asyncio.Queue(maxsize=8)
-        )
+        self._events: asyncio.Queue[
+            Optional[Union[CallerInput, SpeechStarted, PartialTranscript, Exception]]
+        ] = asyncio.Queue(maxsize=8)
+        # Set while a partial is waiting in the queue, so at most one ever is.
+        self._liveness_queued = False
         self._stream: Optional[TranscriptionStream] = None
         self._closer: Optional[asyncio.Task[None]] = None
         self._ready = asyncio.Event()
@@ -55,13 +58,14 @@ class RealtimeMicrophoneTransport:
         barge_in_min_partial_chars: int = 2,
         typing: Optional[Audio] = None,
         typing_volume: float = 0.3,
+        recorder: Optional[CallRecorder] = None,
     ) -> "RealtimeMicrophoneTransport":
         """Connect the recognition socket, then start hardware after the CLI's consent.
 
         `typing` is the sound played under a pause while the agent works; None plays
-        nothing there.
+        nothing there. `recorder`, when given, keeps both sides of the call as heard.
         """
-        device = PyAudioDevice(input_device, output_device)
+        device = PyAudioDevice(input_device, output_device, recorder)
         if typing is not None:
             device.load_bed(typing, typing_volume)
         device.start()
@@ -126,7 +130,7 @@ class RealtimeMicrophoneTransport:
             await stream.feed(packet)
 
     async def _receive(self, stream: TranscriptionStream) -> None:
-        """Display recognition as it arrives; forward turns and the barge-in signal.
+        """Display recognition as it arrives; forward turns, barge-in, and speech in progress.
 
         With barge_in_on_partial the raw VAD onset is shown but not forwarded: a
         SpeechStarted is queued instead on the first partial of an utterance that carries
@@ -141,13 +145,18 @@ class RealtimeMicrophoneTransport:
                 if self._show_transcripts:
                     # Overwrite in place: partials are revisions of the same utterance.
                     print("\r  … " + event.text[:100].ljust(100), end="", flush=True)
-                if (
-                    self._barge_in_on_partial
-                    and barge_in_armed
-                    and len(event.text.strip()) >= self._barge_in_min_partial_chars
-                ):
+                words = len(event.text.strip()) >= self._barge_in_min_partial_chars
+                if self._barge_in_on_partial and barge_in_armed and words:
                     barge_in_armed = False
                     await self._events.put(SpeechStarted())
+                elif words and not self._liveness_queued:
+                    # The caller is still talking. A live call asked "are you still on
+                    # the call?" over a caller mid-way through a long sentence, because
+                    # between the onset and the final nothing said they were still
+                    # there. One waiting partial says it; more would only fill the queue
+                    # a final transcript has to get through, so the rest are dropped.
+                    self._events.put_nowait(event)
+                    self._liveness_queued = True
                 continue
             if isinstance(event, SpeechStarted):
                 if self._show_transcripts:
@@ -178,11 +187,16 @@ class RealtimeMicrophoneTransport:
         """The live demo always plays generated speech."""
         return True
 
-    async def receive(self) -> Optional[Union[CallerInput, SpeechStarted]]:
-        """Return caller onset or a final transcript; surface stream errors to the manager."""
+    async def receive(self) -> Optional[Union[CallerInput, SpeechStarted, PartialTranscript]]:
+        """Return caller onset, speech still arriving, or a final transcript.
+
+        Stream errors are surfaced to the manager.
+        """
         event = await self._events.get()
         if isinstance(event, Exception):
             raise event
+        if isinstance(event, PartialTranscript):
+            self._liveness_queued = False
         return event
 
     async def set_language(self, language: str) -> None:

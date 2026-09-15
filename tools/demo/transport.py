@@ -4,6 +4,7 @@ import asyncio
 from typing import Optional, Union
 
 from tools.demo.audio_device import PyAudioDevice
+from tools.demo.recorder import CallRecorder
 from voice_agent.shared.models import Audio, CallerInput, SpeechStarted
 from voice_agent.transports.vad import VadSegmenter, VadSettings
 
@@ -32,14 +33,15 @@ class MicrophoneTransport:
         echo_guard_seconds: float = 0.0,
         typing: Optional[Audio] = None,
         typing_volume: float = 0.3,
+        recorder: Optional[CallRecorder] = None,
     ) -> "MicrophoneTransport":
         """Initialize local VAD and hardware after the CLI obtains explicit consent.
 
         `typing` is the sound played under a pause while the agent works; None plays
-        nothing there.
+        nothing there. `recorder`, when given, keeps both sides of the call as heard.
         """
         vad = await VadSegmenter.create(vad_settings)
-        device = PyAudioDevice(input_device, output_device)
+        device = PyAudioDevice(input_device, output_device, recorder)
         if typing is not None:
             device.load_bed(typing, typing_volume)
         device.start()
