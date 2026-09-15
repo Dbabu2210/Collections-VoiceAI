@@ -8,30 +8,62 @@ policy, and the per-turn audit trail.
 
 import json
 import re
-from datetime import date
-from typing import Any, Dict, List, Optional
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Set
 
 from voice_agent.personas.actions import ActionGate
-from voice_agent.personas.amounts import breakdown, owed_instruction
-from voice_agent.personas.assessment import TurnAnalyzer, presence_only
+from voice_agent.personas.amounts import Balance, breakdown, owed_instruction
+from voice_agent.personas.assessment import (
+    TurnAnalyzer,
+    affirms,
+    asks_for_time,
+    declines_identity,
+    handing_over,
+    holds_offer,
+    means_to_pay,
+    mentions_a_call,
+    mentions_paying,
+    offers_full,
+    presence_only,
+)
+from voice_agent.personas.callbacks import (
+    CallbackPolicy,
+    ask as ask_for_callback,
+    begin as begin_callback,
+    give_up as close_callback,
+    read_slot,
+    stand_down,
+    wants_to_talk_now,
+)
 from voice_agent.personas.evidence import EvidenceStore
 from voice_agent.personas.models import (
+    AccountEvidence,
+    Assessment,
+    ConversationState,
     DecisionAudit,
     Guidance,
     PaymentStatus,
     Topic,
 )
-from voice_agent.personas.promises import PromisePolicy
+from voice_agent.personas.promises import CIBIL_ALREADY_SAID, PromisePolicy
 from voice_agent.personas.prompts_new import collections_prompt
-from voice_agent.personas.scheduling import clock, day_with_words, next_working_day
+from voice_agent.personas.scheduling import clock
 from voice_agent.personas.spoken import (
+    ABUSE_CLOSE,
     AGENT_NAME,
+    CIBIL_REMINDER,
+    HOLDER_ASK,
+    HOLDER_WAIT,
+    HOLDER_WHEN,
     PROMISE_NOTED_CLOSE,
     WRONG_NUMBER_CLOSE,
+    holder_line,
     is_check_in,
+    opening_line,
 )
 from voice_agent.shared.language import language_name, select_language
 from voice_agent.shared.models import CallSession, Role
+from voice_agent.shared.pronunciation import for_speech
 from voice_agent.shared.numbers import balance_phrase, overdue_phrase, spoken_rupees
 
 # Past this many days overdue the figure is worth stating once during a deflection.
@@ -65,20 +97,172 @@ def last_question(session: CallSession) -> str:
     return ""
 
 
-def close_with_a_callback(today: date) -> str:
-    """Return the instruction that ends a call by committing to a callback.
+def times_said(session: CallSession, line: str) -> int:
+    """Return how many times the agent has actually said this fixed line on this call.
+
+    Asked of the transcript, never of a flag set when the line was chosen: two to four
+    replies a call are talked over, and a reply that was talked over never reaches the
+    transcript. The line is compared as it was stored, after `for_speech`.
+    """
+    said = for_speech(line, session.language)
+    return sum(
+        1 for message in session.messages if message.role is Role.ASSISTANT and message.content == said
+    )
+
+
+# Nothing about their credit is raised on top of any of these: each has its own handling,
+# and a CIBIL reminder beside a hardship, a refusal or a disputed payment is pressure.
+_NO_CIBIL_REMINDER = frozenset(
+    {
+        Topic.REFUSAL,
+        Topic.HARDSHIP,
+        Topic.HELPLESSNESS,
+        Topic.FRUSTRATION,
+        Topic.ALREADY_PAID,
+        Topic.TRANSACTION,
+        Topic.RETURNED_PAYMENT,
+        Topic.SETTLEMENT,
+        Topic.FRAUD,
+        Topic.COURT_CASE,
+        Topic.GOVERNMENT_COMPLAINT,
+        Topic.LOST_PHONE,
+        Topic.WRONG_PERSON,
+        Topic.ABUSE,
+        Topic.SUICIDE,
+        Topic.ACCOUNT_MISMATCH,
+        Topic.THIRD_PARTY,
+    }
+)
+# A payment date further off than this is asking for time, however it was said.
+FAR_PAYMENT_DATE = timedelta(days=7)
+
+
+def cibil_reminder_due(
+    state: ConversationState,
+    evidence: AccountEvidence,
+    assessment: Assessment,
+    topics: Set[Topic],
+    said_now: str,
+    today: date,
+) -> bool:
+    """Return whether this turn is the one to remind them, once, about their CIBIL score.
+
+    A customer who means to pay and asks for more time - "கொஞ்சம் arrange பண்ணனும்", "give
+    me some time, I'll pay after my salary", "ஒரு 1 month-ல கட்டுறேன்" - is told once,
+    politely, that the overdue is affecting their CIBIL score and that paying soon helps.
+    Somebody who only says "not now" has not said they will pay and hears nothing about it,
+    and nor does a turn `_NO_CIBIL_REMINDER` covers. Once it has come up by any route, it
+    is never raised again.
+    """
+    age = state.customer_age
+    if (
+        state.cibil_stated
+        or state.collection_paused
+        or state.crisis_active
+        or state.third_party
+        or state.confirmed_promise is not None
+        or not evidence.dpd
+        or (age is not None and age >= 75)
+        or topics & _NO_CIBIL_REMINDER
+    ):
+        return False
+    due = assessment.proposed_date
+    asking = (
+        Topic.DELAY_REQUEST in topics
+        or asks_for_time(said_now)
+        or (due is not None and due > today + FAR_PAYMENT_DATE)
+    )
+    willing = means_to_pay(said_now) or due is not None or assessment.proposed_amount is not None
+    return asking and willing
+
+
+# What a reply spends, put back as it stood when the reply never reached the caller.
+_SPENT = (
+    "payment_asks",
+    "refusals",
+    "delay_requests",
+    "amount_explained",
+    "dpd_stated",
+    "opening_repeats",
+    "cibil_stated",
+)
+
+
+def previous_reply_heard(session: CallSession) -> bool:
+    """Return whether the reply to the caller's previous turn reached the transcript.
+
+    A recorded call's greeting and the two replies after it were all talked over, and each
+    of those turns still spent an ask for money, so the first line the customer heard was
+    the ladder's last step: a callback. Asked of the transcript, as `times_said` is: a
+    reply that was talked over is never stored, and a check-in is not that reply.
+    """
+    turns = [index for index, message in enumerate(session.messages) if message.role is Role.USER]
+    if len(turns) < 2:
+        return True
+    return any(
+        message.role is Role.ASSISTANT and not is_check_in(message.content)
+        for message in session.messages[turns[-2] + 1 : turns[-1]]
+    )
+
+
+def reread(
+    assessment: Assessment,
+    state: ConversationState,
+    balance: Optional[Balance],
+    text: str,
+    answering_full: bool,
+    callback: bool = False,
+) -> Assessment:
+    """Return the assessment with what the call so far says the customer's words meant.
+
+    The analyzer reads one turn and cannot see where the call is. Three readings depend
+    on it. In reply to the question about the full amount, "அவ்வளவு தான்" keeps the
+    amount already offered, and "full-ஆ கட்டுறேன்" - or a plain yes - offers the whole
+    balance, which they then hear read back before anything is recorded. A turn that
+    offers an amount is not a refusal, whatever else it says: "full-ஆ கட்ட முடியாது,
+    5000 தான்" is an offer, and left as a refusal it would never be read back, because
+    the promise policy stands aside for one. And a day said about a callback is never a
+    payment date: a recorded call read "10 நாள் கழிச்சு கூப்பிடுங்க" as both.
+    """
+    update: Dict[str, Any] = {}
+    waiting = (
+        answering_full
+        and state.proposed_amount is not None
+        and state.pending_promise is None
+        and assessment.proposed_amount is None
+        and not assessment.declines_proposal
+    )
+    if waiting and balance is not None and offers_full(text):
+        update["proposed_amount"] = balance.outstanding
+    elif waiting and holds_offer(text):
+        update["proposed_amount"] = state.proposed_amount
+    elif waiting and balance is not None and affirms(text):
+        # A recorded call answered "ஆமாம் sir, I think அது பண்ண முடியும்னு நினைக்கிறேன்".
+        update["proposed_amount"] = balance.outstanding
+    if update.get("proposed_amount", assessment.proposed_amount) is not None:
+        update["topics"] = [topic for topic in assessment.topics if topic is not Topic.REFUSAL]
+    elif callback:
+        update["topics"] = [
+            topic for topic in assessment.topics if topic is not Topic.PROMISE_TO_PAY
+        ]
+        update.update(proposed_date=None, date_span_count=None, date_span_unit=None)
+    return assessment.model_copy(update=update) if update else assessment
+
+
+def close_with_a_callback() -> str:
+    """Return the instruction that ends a call by saying a colleague will call back.
 
     Used wherever the customer has been asked enough: a further question is what
-    turns a deferral into a complaint, so the turn commits to a day instead. No
-    transfer capability exists, so this never promises one on this call.
+    turns a deferral into a complaint. No day is named, because nothing was booked, and
+    a day said here is a promise nobody recorded. No transfer capability exists, so this
+    never promises one on this call.
     """
     return (
         "Stop asking. Apologize once, briefly, for taking their time, say that a "
-        "colleague will call them back on "
-        + day_with_words(next_working_day(today))
-        + " during working hours, thank them, and end. Do not ask another question, do "
-        "not offer further help, do not mention the balance, and never say you are "
-        "transferring the call or that they should stay on the line."
+        "colleague will call them back during working hours, thank them, and end. Do not "
+        "name a day or a time, do not ask another question, do not offer further help, do "
+        "not mention the balance, and never say you are transferring the call or that "
+        "they should stay on the line."
     )
 
 
@@ -99,6 +283,7 @@ class PersonaService:
         if minimum_promise_dpd < 1:
             raise ValueError("Promise-to-pay eligibility requires a positive DPD threshold")
         self._promises = PromisePolicy(minimum_promise_dpd)
+        self._callbacks = CallbackPolicy()
 
     def actions(self, session: CallSession) -> ActionGate:
         """Return a gate bound to this call; never reuse one across calls."""
@@ -115,6 +300,11 @@ class PersonaService:
         wall_clock = clock()
         today = wall_clock.today
         state = session.conversation
+        if state.unheard_restore and not previous_reply_heard(session):
+            # Nothing the last reply asked or said reached them, so none of it is spent.
+            for spent, value in state.unheard_restore.items():
+                setattr(state, spent, value)
+        state.unheard_restore = {spent: getattr(state, spent) for spent in _SPENT}
         # Only said they are there, in answer to a check-in.
         present = False
         if state.presence_check:
@@ -125,7 +315,9 @@ class PersonaService:
                 and latest.role is Role.USER
                 and presence_only(latest.content)
             )
-            asked = last_question(session) if present else ""
+            # Never to somebody answering for the customer: the question before the
+            # silence may be the one about the money.
+            asked = last_question(session) if present and not state.third_party else ""
             if asked:
                 # "ஆமா, இருக்கேன்" answers "are you still on the call?", not the question
                 # before it. Read by the analyzer, a bare "ஆமா" after a pending read-back
@@ -142,6 +334,69 @@ class PersonaService:
         evidence = await self._evidence.get(session.request.account_id)
         if evidence.account_id != session.request.account_id:
             raise ValueError("Evidence adapter returned another account")
+        last = session.messages[-1] if session.messages else None
+        said_now = last.content if last is not None and last.role is Role.USER else ""
+        # The arithmetic is done here, not by the model. A wrong balance spoken to a
+        # customer is a compliance problem, so the figures are computed and quoted.
+        balance = breakdown(evidence)
+        # "Say the balance once" is a rule about what the customer has heard, and the
+        # flag only knew about the turns where the instruction below fired. On a live
+        # call the model read the figure out of the evidence block on its own first
+        # turn, the flag stayed false, and two turns later this told it to give the
+        # whole breakdown again - which it did, in almost the same words. So the
+        # transcript is what decides: if the figure has been said, it has been said.
+        if balance is not None and not state.amount_explained:
+            said = spoken_rupees(balance.outstanding)
+            state.amount_explained = any(
+                message.role is Role.ASSISTANT and said in message.content
+                for message in session.messages
+            )
+        # Only the reply straight after the full-amount question answers it: a "no" three
+        # turns later is about something else.
+        answering_full = state.awaiting_full_answer
+        state.awaiting_full_answer = False
+        slot = read_slot(said_now, wall_clock.now)
+        # An amount, or a date said as the day they will pay, is a negotiation, and it
+        # takes over from a callback being arranged: a recorded call answered the callback
+        # question with "10, 12 days" and went on to offer twenty-five thousand rupees.
+        # Fed up with the calls and naming the day they can pay by, that day is a payment
+        # date whatever else the turn says about being called.
+        offering = assessment.proposed_amount is not None or (
+            assessment.proposed_date is not None
+            and mentions_paying(said_now)
+            and (not mentions_a_call(said_now) or Topic.FRUSTRATION in assessment.topics)
+        )
+        if state.arranging_callback and offering:
+            stand_down(state)
+        # "No, no, you can talk to me": the callback being arranged is not wanted, and the
+        # call goes on with the account. Somebody answering for the customer is never told
+        # about the account, so for them the arrangement stands.
+        talking_now = (
+            state.arranging_callback
+            and not state.third_party
+            and not slot.usable
+            and wants_to_talk_now(said_now)
+        )
+        if talking_now:
+            stand_down(state)
+            state.disposition = "conversation_completed"
+            if not state.asks_restarted:
+                # Otherwise the next ask is the ladder's last step again, and that step is
+                # the callback they have just turned down.
+                state.asks_restarted = True
+                state.payment_asks = 0
+        # A callback being arranged, or asked for with a day or a time in it - "call me
+        # Monday at 5", "10 நாள் கழிச்சு கூப்பிடுங்க" - whether or not the agent asked.
+        callback_turn = not offering and (
+            state.arranging_callback
+            or (
+                mentions_a_call(said_now)
+                and slot.usable
+                and state.pending_promise is None
+                and state.callback_booked is None
+            )
+        )
+        assessment = reread(assessment, state, balance, said_now, answering_full, callback_turn)
         # The transport-side check runs first and knows which language the call was
         # already in, which is what tells a request apart from a complaint about the
         # language being spoken. This path only covers what that one missed, so it
@@ -156,6 +411,39 @@ class PersonaService:
         confirmation = False
         # Set only where the exact words are compliance text rather than conversation.
         spoken: Optional[str] = None
+        # Spoken after `spoken`, once the caller has heard it being noted down.
+        then_note: Optional[str] = None
+        # Set where this turn is built on asking how much they can pay, which the rule
+        # against repeating the previous question must not then forbid.
+        reasks = False
+        pushed_before = state.full_amount_pushed
+        named = evidence.customer is not None
+        # Somebody else answering for the customer. Before the opening's identity question
+        # has been answered, a reply that opens on "இல்ல" says so as plainly as "I'm his
+        # wife" does.
+        third_party_turn = named and (
+            Topic.THIRD_PARTY in topics
+            or (not state.identity_confirmed and declines_identity(said_now))
+        )
+        third_party = third_party_turn or state.third_party
+        # The greeting was talked over, so nobody has heard who is calling, that it is an AI,
+        # or the question whether this is the customer. Two recorded calls took a "Hello sir"
+        # said over it as the customer confirming who they were, and one read the balance
+        # out on the next line. So the greeting is said again, once, before anything else.
+        greeting = session.request.opening
+        greeted = not greeting or any(
+            message.role is Role.ASSISTANT
+            and message.content in (greeting, for_speech(greeting, session.request.language))
+            for message in session.messages
+        )
+        reopening = (
+            not greeted
+            and not third_party
+            and state.opening_repeats < 1
+            and not times_said(session, opening_line(evidence, session.language, self._agent_name))
+        )
+        if named and not third_party and not reopening and Topic.WRONG_PERSON not in topics:
+            state.identity_confirmed = True
         age = (
             evidence.customer_age if evidence.customer_age is not None else assessment.customer_age
         )
@@ -190,9 +478,61 @@ class PersonaService:
                 "Share nothing about the account, read no digits back, ask nothing, and "
                 "do not ask them to pass on a message."
             )
+        elif Topic.ABUSE in topics:
+            # Below the crisis latch and the wrong number, above everything else: an
+            # abusive caller is not argued with, persuaded, or asked anything more.
+            state.disposition = "abusive_close"
+            terminal = True
+            spoken = ABUSE_CLOSE.get(session.language)
+            instructions.append(
+                "They were abusive. Do not argue or answer the insult. Say only that a "
+                "colleague will get in touch, thank them, and end."
+            )
         elif assessment.wants_to_end:
             state.disposition = "customer_requested_stop"
             terminal = True
+        elif reopening:
+            # See `reopening` above. Nothing about the account is said and nothing else is
+            # asked; their answer to who they are is read on the next turn.
+            state.opening_repeats += 1
+            spoken = opening_line(evidence, session.language, self._agent_name)
+        elif third_party:
+            # Nothing about the account reaches this person, so every step is a fixed
+            # line, and which one comes next is read off what has actually been said.
+            handling = "careful_verifier"
+            state.third_party = True
+            name = evidence.customer.spoken_name if evidence.customer is not None else ""
+            ask, wait, when = (
+                holder_line(lines, name, session.language)
+                for lines in (HOLDER_ASK, HOLDER_WAIT, HOLDER_WHEN)
+            )
+            opening = opening_line(evidence, session.language, self._agent_name)
+            if not times_said(session, ask):
+                spoken = ask
+            elif times_said(session, when) or callback_turn:
+                # When the account holder can be reached is arranged like any callback:
+                # read back to whoever answered, and booked on their yes. A recorded call
+                # hung up on its own question about the time, because the turn after this
+                # question was always the last one.
+                if not state.arranging_callback:
+                    begin_callback(state, when if times_said(session, when) else "")
+                plan = self._callbacks.guide(session, said_now, wall_clock.now, name)
+                spoken, terminal, then_note = plan.spoken_override, plan.terminal, plan.then_note
+            elif (
+                times_said(session, wait)
+                and not third_party_turn
+                and times_said(session, opening) < 2
+            ):
+                # Whoever speaks after the wait is taken to be the customer, and is asked
+                # exactly what the call opened with: an AI assistant, for this bank, and
+                # whether this is them. Their answer is read afresh on the next turn.
+                spoken = opening
+                state.third_party = False
+                state.identity_confirmed = False
+            elif handing_over(said_now) and not times_said(session, wait):
+                spoken = wait
+            else:
+                spoken = when
         elif Topic.ACCOUNT_MISMATCH in topics:
             handling = "careful_verifier"
             state.mismatch_count += 1
@@ -232,7 +572,30 @@ class PersonaService:
             terminal = True
             instructions.append(
                 "A specialist handoff is already recorded for this call. Do not "
-                "escalate again and do not repeat the offer. " + close_with_a_callback(today)
+                "escalate again and do not repeat the offer. " + close_with_a_callback()
+            )
+        elif callback_turn and (
+            # "நீங்க தான்" and "போதும்" are frustration words, and also how a yes to a
+            # read-back is sometimes said: only a turn with neither a slot nor a yes in it
+            # is left to the frustration close.
+            Topic.FRUSTRATION not in topics or slot.usable or affirms(said_now)
+        ):
+            # A callback being arranged, in fixed lines: which day, what time, the
+            # read-back, and the booking once they say yes to it. See `callbacks.py`.
+            plan = self._callbacks.guide(session, said_now, wall_clock.now)
+            spoken, terminal, then_note = plan.spoken_override, plan.terminal, plan.then_note
+        elif Topic.FRUSTRATION in topics and offering:
+            # "நான் already சொல்லிட்டேன் 4 வாட்டி ... ஒரு 1 month ஆகும் கட்டுறதுக்கு": fed up,
+            # and the answer in the same breath. A recorded call closed on the complaint and
+            # never heard the month. The complaint gets an apology, and the promise policy
+            # below takes their own offer forward, asking only for what is still missing -
+            # which is not the question they are fed up with, so the repeat rule stands aside.
+            reasks = True
+            instructions.append(
+                "They are fed up with being called about this, and in the same breath told "
+                "you what they can do. Apologize once, in a few words, for the repeated calls. "
+                "Do not argue, explain, or say how often anyone called. Then take their offer "
+                "forward as the instruction about it says."
             )
         elif Topic.FRUSTRATION in topics:
             # The complaint is about being asked, so the reply owes them a decision.
@@ -240,18 +603,14 @@ class PersonaService:
             terminal = True
             instructions.append(
                 "They are frustrated at being asked the same thing repeatedly, and they "
-                "are right. " + close_with_a_callback(today)
+                "are right. " + close_with_a_callback()
             )
         elif Topic.DELAY_REQUEST in topics:
             state.delay_requests += 1
             if state.callback_asks:
-                # Already asked once for a callback time and did not get one.
-                state.disposition = "callback_requested"
+                # A callback was asked about already, and a negotiation took over from it.
                 terminal = True
-                instructions.append(
-                    "They have deferred again after being asked for a callback time. "
-                    + close_with_a_callback(today)
-                )
+                spoken = close_callback(state, session.language)
             # The days-overdue figure is a fact, stated at most once. Repeating it on
             # every deflection is pressure, which the prompt forbids.
             elif evidence.dpd is not None and evidence.dpd >= LONG_OVERDUE_DAYS:
@@ -268,16 +627,9 @@ class PersonaService:
                         "or a deadline."
                     )
                 elif state.delay_requests >= 2:
-                    state.disposition = "callback_requested"
-                    state.callback_asks += 1
-                    instructions.append(
-                        "They have asked to defer twice. Do not repeat the overdue figure "
-                        "or ask a third time. Arrange a callback instead: propose "
-                        + day_with_words(next_working_day(today))
-                        + " or another working day they prefer, ask what time of day suits "
-                        "them, then close. Never offer a Saturday or a Sunday. This is the "
-                        "only time you may ask them for a callback time."
-                    )
+                    # Deferred twice: the overdue figure is not repeated and the date is not
+                    # asked for a third time. The call asks when a colleague may call.
+                    spoken = ask_for_callback(state, session.language)
         elif Topic.HELPLESSNESS in topics:
             handling = "hardship_support"
             # "What can I do" is agreement without a plan; give options, not repetition.
@@ -286,6 +638,51 @@ class PersonaService:
                 "or the overdue days. Offer one concrete, smaller next step - a part "
                 "payment they choose the size of, or a later date - and ask which suits."
             )
+        elif Topic.REFUSAL in topics:
+            state.refusals += 1
+            if Topic.HARDSHIP in topics:
+                handling = "hardship_support"
+            if state.refusals == 1:
+                # A recorded call answered "கட்ட முடியாது" with "பரவாயில்ல" - that's fine -
+                # and closed. The customer hears instead, once, what not paying is doing.
+                reasks = True
+                lead = ""
+                if Topic.HARDSHIP in topics:
+                    lead = "They have told you about a hardship: acknowledge it first, in a few words. "
+                if balance is not None and not state.amount_explained:
+                    state.amount_explained = True
+                    lead += (
+                        "They have not been told what is owed yet. "
+                        + owed_instruction(balance, session.language)
+                        + " "
+                    )
+                period = ""
+                if evidence.dpd and not state.dpd_stated:
+                    state.dpd_stated = True
+                    period = " for " + overdue_phrase(evidence.dpd)
+                # The CIBIL point is made once a call, and a request for more time may have
+                # made it already.
+                cibil, guard = " and that this is affecting their CIBIL score,", ""
+                if state.cibil_stated:
+                    cibil, guard = ",", " " + CIBIL_ALREADY_SAID
+                state.cibil_stated = True
+                instructions.append(
+                    lead
+                    + 'They say they cannot pay. Never tell them that is fine - no "பரவாயில்ல", '
+                    'no "no problem". Say once, plainly, that the account is already overdue'
+                    + period
+                    + cibil
+                    + " and that paying even part of it now helps. Then ask how much they can "
+                    "pay. Never say it blocks every future loan, and never make it a threat."
+                    + guard
+                )
+            elif not state.callback_asks:
+                # They still cannot pay, so the call stops asking about money and asks
+                # when a colleague may call them back.
+                spoken = ask_for_callback(state, session.language)
+            else:
+                terminal = True
+                spoken = close_callback(state, session.language)
         elif assessment.needs_clarification:
             handling = "careful_verifier"
             instructions.append(
@@ -312,6 +709,8 @@ class PersonaService:
 
         if (
             not terminal
+            and not third_party
+            and spoken is None
             and state.confirmed_promise is not None
             and topics <= {Topic.GENERAL}
             and not assessment.proposed_amount
@@ -322,6 +721,12 @@ class PersonaService:
             # ends on the fixed close rather than the model offering more help.
             terminal = True
             spoken = PROMISE_NOTED_CLOSE.get(session.language)
+        if talking_now and not terminal and spoken is None:
+            instructions.append(
+                "They would rather talk now than be called back. Say that is fine in a few "
+                "words and carry on with the account. Do not mention a callback or a "
+                "colleague calling them again."
+            )
         if present:
             instructions.append(
                 "Your last line only checked they were still on the call, and they said "
@@ -352,28 +757,20 @@ class PersonaService:
                 "Never answer their question with a question of your own."
             )
 
-        # The arithmetic is done here, not by the model. A wrong balance spoken to a
-        # customer is a compliance problem, so the figures are computed and quoted.
-        balance = breakdown(evidence)
         offered = assessment.proposed_amount
-        # "Say the balance once" is a rule about what the customer has heard, and the
-        # flag only knew about the turns where the instruction below fired. On a live
-        # call the model read the figure out of the evidence block on its own first
-        # turn, the flag stayed false, and two turns later this told it to give the
-        # whole breakdown again - which it did, in almost the same words. So the
-        # transcript is what decides: if the figure has been said, it has been said.
-        if balance is not None and not state.amount_explained:
-            said = spoken_rupees(balance.outstanding)
-            state.amount_explained = any(
-                message.role is Role.ASSISTANT and said in message.content
-                for message in session.messages
-            )
+        offered_line: Optional[str] = None
         # Set by whichever branch below put figures in front of the customer, so the
         # minimum due is offered alongside them and never on its own.
         quoted_the_money = False
-        if balance is not None and not terminal and not state.collection_paused:
+        if (
+            balance is not None
+            and not terminal
+            and not state.collection_paused
+            and not third_party
+            and spoken is None
+        ):
             if offered is not None and offered <= balance.outstanding:
-                instructions.append(
+                offered_line = (
                     "They have offered "
                     + spoken_rupees(offered)
                     + ". Say plainly what that leaves: "
@@ -381,6 +778,7 @@ class PersonaService:
                     + ". Say those words as they are written here; do not read the digits "
                     "out and do not work the subtraction out yourself."
                 )
+                instructions.append(offered_line)
             elif Topic.REMAINDER_QUERY in topics and balance.spoken_split is not None:
                 # Before the general balance answer, because it is the same question
                 # asked more precisely, and answering both puts five figures into a
@@ -426,8 +824,20 @@ class PersonaService:
                     "not a settlement, and that the rest stays outstanding."
                 )
 
+        promise_guidance = None
+        asks_before = state.payment_asks
+        if not terminal and not third_party and spoken is None:
+            promise_guidance = self._promises.guide(
+                assessment, evidence, state, today, session.language
+            )
+        if offered_line is not None and state.full_amount_pushed and not pushed_before:
+            # The one push for the full amount replaces saying what the offer would leave.
+            instructions.remove(offered_line)
+        # The ladder's second ask is built on asking how much they can pay now.
+        reasks = reasks or (asks_before == 1 and state.payment_asks == 2)
+
         asked = last_question(session)
-        if asked and not terminal:
+        if asked and not terminal and not reasks and spoken is None:
             instructions.append(
                 'Your previous turn ended with this question: "'
                 + asked
@@ -436,24 +846,54 @@ class PersonaService:
                 "ask something that moves this forward, or say what happens next."
             )
 
-        promise_guidance = None
-        if not terminal:
-            promise_guidance = self._promises.guide(
-                assessment, evidence, state, today, session.language
-            )
-            if promise_guidance is not None:
-                instructions.append(promise_guidance.prompt)
-                confirmation = promise_guidance.requests_promise_confirmation
-                if promise_guidance.terminal:
-                    # Two steps end the call: a confirmed promise, which keeps its own
-                    # disposition, and the ladder's last step, which commits to a
-                    # callback. A live call hung up in the middle of asking for a date,
-                    # because the ask count had reached its limit on an earlier turn and
-                    # this test was the count rather than the instruction actually
-                    # given: the customer heard a question and then the line go dead.
-                    terminal = True
-                    if state.disposition != "promise_to_pay_confirmed":
-                        state.disposition = "callback_requested"
+        if promise_guidance is not None:
+            instructions.append(promise_guidance.prompt)
+            confirmation = promise_guidance.requests_promise_confirmation
+            if promise_guidance.terminal:
+                # Two steps end the call: a confirmed promise, which keeps its own
+                # disposition, and the ladder's last step, which commits to a
+                # callback. A live call hung up in the middle of asking for a date,
+                # because the ask count had reached its limit on an earlier turn and
+                # this test was the count rather than the instruction actually
+                # given: the customer heard a question and then the line go dead.
+                terminal = True
+                if state.disposition != "promise_to_pay_confirmed":
+                    state.disposition = "callback_requested"
+
+        override = spoken or (promise_guidance.spoken_override if promise_guidance else None)
+        if Topic.CREDIT_CONCERN in topics and not terminal:
+            # They raised it, and the prompt has the reply say what the overdue is doing to it.
+            state.cibil_stated = True
+        elif (
+            not terminal
+            and not third_party
+            and cibil_reminder_due(state, evidence, assessment, topics, said_now, today)
+        ):
+            reminder = CIBIL_REMINDER.get(session.language) or CIBIL_REMINDER["en-IN"]
+            if override is None:
+                state.cibil_stated = True
+                instructions.append(
+                    "They are asking for more time, and they mean to pay. Say once, politely, "
+                    "that because the account is already overdue it is affecting their CIBIL "
+                    'score, and that paying it soon is better for them - the way "'
+                    + reminder
+                    + '" says it - in the same sentence as anything this turn says about how '
+                    "long it has been overdue. It is a fact, never a threat: do not say it "
+                    "blocks future loans, and do not raise it again on this call."
+                )
+            elif state.callback_kind == "ask" and override == state.callback_line:
+                # In front of the question asking when a colleague may call, which is where a
+                # recorded call's "கொஞ்சம் arrange பண்ணனும்" went. Stored whole, so `_heard`
+                # still finds the line in the transcript on the next turn.
+                state.cibil_stated = True
+                override = reminder + " " + override.removeprefix("சரி. ").removeprefix("Okay. ")
+                state.callback_line = override
+            elif spoken is None and confirmation:
+                # In front of the read-back of a payment date a long way off. The yes it asks
+                # for is still to the amount and the date.
+                state.cibil_stated = True
+                override = reminder + " " + override
+            # Any other fixed line is left as it is, and the reminder waits for a later turn.
 
         # Last, so a turn that only became terminal in the promise ladder still says
         # so. The model is told to end the call on the same turn it is told to close.
@@ -483,8 +923,12 @@ class PersonaService:
         }
         if evidence.settlement_authorized and evidence.settlement_description:
             facts["authorized_settlement_terms"] = evidence.settlement_description
-        if not state.collection_paused and not terminal:
+        if not state.collection_paused and not terminal and not third_party:
             facts.update(json.loads(evidence.model_dump_json(include={"dpd"})))
+            if evidence.dpd:
+                # How long it has been overdue, in the words a person says it: nobody
+                # says or hears "six thousand three hundred and ninety-two days".
+                facts["overdue_period_spoken"] = overdue_phrase(evidence.dpd)
             if evidence.last_four:
                 # Spaced, because this is read out a digit at a time. Named so the
                 # model can tell it apart from a number it must not say: a call
@@ -545,9 +989,10 @@ class PersonaService:
             collections_prompt(session.language),
             terminal,
             confirmation,
-            spoken or (promise_guidance.spoken_override if promise_guidance else None),
+            override,
             turn,
-            # The line after the note belongs to the promise's own words, never to a
-            # line this turn chose instead of them.
-            then_note=promise_guidance.then_note if promise_guidance and not spoken else None,
+            # The line after the note belongs to whichever words chose the note: a booked
+            # callback's, or the promise's, never a line this turn chose instead of them.
+            then_note=then_note
+            or (promise_guidance.then_note if promise_guidance and not spoken else None),
         )
