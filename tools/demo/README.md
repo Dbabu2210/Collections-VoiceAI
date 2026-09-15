@@ -113,6 +113,23 @@ persist outcomes in PostgreSQL as well. Do not enable real database connections
 without authorization. No dialing, payment submission, SMS, or human transfer is
 performed by the demo.
 
+## Recording the conversation
+
+Every run also saves the whole conversation as one WAV that others can listen to and give
+feedback on: your microphone, the agent's voice, and the typing sound under its pauses,
+mixed the way you heard them. It goes to `output/audio_files_output/` (ignored by git),
+named like the outcome JSON - `<case-id>-<call-id>.wav`, or `<call-id>.wav` when no
+`--case-id` is given, so pass `--case-id` to get the case prefix. The file is written when
+the demo ends, after Ctrl-C or a failed call too, and its path and length are printed.
+
+The format is mono 16 kHz 16-bit PCM, about 1.9 MB a minute. WhatsApp sends a `.wav` as a
+document, which the listener taps to play. The microphone is recorded raw, before the echo
+guard mutes it, so talking over the agent stays audible even where the agent ignored it.
+On an open speaker the microphone also picks up the agent, which then sounds slightly
+doubled; a headset gives the cleanest file. The agent reads the customer's name, last four
+digits, and amounts aloud, so the recording carries them too - mind who receives it.
+`--recording-dir` saves it elsewhere and `--no-recording` turns it off.
+
 ## Scenario checklist
 
 Both languages use the same policy and evidence rules, each through its own prompt. These are manual examples,
