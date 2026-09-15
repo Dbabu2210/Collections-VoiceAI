@@ -197,6 +197,9 @@ class ActionGate:
             return self._refuse(
                 name, "Refused. Collection is paused pending verification or a dispute."
             )
+        # Somebody answering for the customer may still say when to call them back.
+        if state.third_party and name not in _PAUSE_SAFE | {"schedule_callback"}:
+            return self._refuse(name, "Refused. The person on the line is not the customer.")
         if name == "send_payment_link":
             return self._allow(name, {"payment_link": tool.send_payment_link(account)})
         if name == "check_payment":
@@ -211,6 +214,15 @@ class ActionGate:
                 },
             )
         if name == "schedule_callback":
+            # Once only. The call policy books a callback itself after reading it back,
+            # and a second booking is a second colleague calling at another time.
+            if state.callback_booked is not None:
+                return self._refuse(
+                    name,
+                    "Refused. A callback is already booked for "
+                    + state.callback_booked.isoformat()
+                    + ". Do not book another and do not name a different day.",
+                )
             # The calling window is enforced here, not in the prompt: a model that
             # misreads a weekday must not be able to book a Saturday call.
             when, reason = parse_callback(call.parsed().get("when"))
