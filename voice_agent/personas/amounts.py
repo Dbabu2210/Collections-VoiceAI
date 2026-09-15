@@ -132,32 +132,24 @@ def owed_instruction(balance: Balance, language: str) -> str:
     do I owe", and the first ask for a payment - because two wordings drift apart and
     the customer hears the difference as two different figures.
 
-    The split is dictated as two figures in one sentence rather than as a phrase to
-    translate. Told that the remainder was "interest, fees and charges together", a
-    live call said "five thousand, eighty-seven rupees interest, அப்புறம் charges" -
-    it read the three nouns as a list and put the figure on the first one, leaving a
-    charges line with no number against it and a customer who now believes there is a
-    fourth figure nobody has told them.
+    The total only. Recorded calls read the principal and the interest out behind it
+    every time the balance came up, and a customer being asked what they can pay heard
+    three figures and a list instead of the question. The split stays in the evidence,
+    so "என்ன charges?" is still answered with it, and the one turn that asks for both
+    halves - what a part payment would leave - quotes them itself.
     """
-    split = balance.spoken_split
-    if split is None:
+    if balance.spoken_split is None:
         return (
             'State the total outstanding once, in these exact words: "'
             + balance_phrase(balance.outstanding, language)
             + '". The principal split is not in the evidence, so do not state or '
             "estimate one."
         )
-    principal, charges = split
     return (
-        "Give them the money clearly, once, starting with these exact words: "
+        'Give them the money clearly, once, in these exact words: "'
         + balance_phrase(balance.outstanding, language)
-        + ". Then say, in one more sentence, that "
-        + spoken_rupees(principal)
-        + " of that is principal and the remaining "
-        + spoken_rupees(charges)
-        + " is interest and charges. Say the words, never the digits. Both figures "
-        "carry their own amount: never name one of them without its figure, never "
-        "add a third, and never change one."
+        + '". Say the words, never the digits. Do not add the principal and interest '
+        "split: give it only if they ask what the balance is made of, from the evidence."
     )
 
 
