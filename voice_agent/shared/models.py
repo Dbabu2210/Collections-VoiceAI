@@ -199,3 +199,5 @@ class CallOutcome:
     promise_to_pay: Optional[PaymentPromise] = None
     case_id: str = ""
     tool_calls: Tuple[ToolAudit, ...] = ()
+    # The callback booked on this call, in IST, once the customer agreed to it.
+    callback_at: Optional[datetime] = None

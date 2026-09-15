@@ -137,11 +137,13 @@ class CallTransport(Protocol):
         """Return whether the transport requires synthesis in addition to text."""
         ...
 
-    async def receive(self) -> Optional[Union[CallerInput, SpeechStarted]]:
+    async def receive(self) -> Optional[Union[CallerInput, SpeechStarted, PartialTranscript]]:
         """Return onset/final audio events, or None to drain and end input.
 
         A live disconnect must cancel the owning call task or raise an error.
-        Long utterance chunks set continues=True until the final chunk.
+        Long utterance chunks set continues=True until the final chunk. A
+        PartialTranscript only says the caller is still speaking, so the silence
+        check-ins wait; it is never a turn and never cancels a reply.
         """
         ...
 

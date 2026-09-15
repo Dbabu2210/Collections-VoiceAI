@@ -206,10 +206,11 @@ def clock_words(hour: int, minute: int) -> str:
 
 
 def spoken_time(moment: time) -> str:
-    """Return a time of day the way it is said on a call: 'ten thirty in the morning'.
+    """Return a time of day the way it is said on a call: 'eleven o'clock in the morning'.
 
     The part of the day stands in for the twenty-four-hour clock, so nobody hears
-    "nineteen hundred" or has to work out which seven was meant.
+    "nineteen hundred" or has to work out which seven was meant. A whole hour carries
+    "o'clock", as the Tamil lines do; a time with minutes is 'ten thirty in the morning'.
     """
     if moment.hour == 12 and moment.minute == 0:
         return "twelve noon"
@@ -221,4 +222,7 @@ def spoken_time(moment: time) -> str:
         part = "in the afternoon"
     else:
         part = "in the evening"
-    return clock_words(moment.hour, moment.minute) + " " + part
+    said = clock_words(moment.hour, moment.minute)
+    if not moment.minute:
+        said += " o'clock"
+    return said + " " + part
