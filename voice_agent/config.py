@@ -104,6 +104,10 @@ class Settings:
     max_history_messages: int = 40
     max_reply_chars: int = 8000
     minimum_promise_dpd: int = 1
+    # How far out a payment date may be taken without asking once for an earlier
+    # one, counting the call date itself. Ten days per the supplied Bucket X
+    # configuration; an outside-window date is still accepted after that one ask.
+    max_ptp_window: int = 10
     # Per-call usage and duration records, one set of files per day. Set the
     # directory to an empty string to record nothing.
     usage_log_dir: str = "output/usage"
@@ -123,6 +127,7 @@ class Settings:
             self.max_history_messages,
             self.max_reply_chars,
             self.minimum_promise_dpd,
+            self.max_ptp_window,
             self.asr_silence_ms,
             self.tts_min_buffer_size,
             self.tts_max_chunk_length,
@@ -217,6 +222,7 @@ class Settings:
             max_history_messages=int(os.getenv("MAX_HISTORY_MESSAGES", "40")),
             max_reply_chars=int(os.getenv("MAX_REPLY_CHARS", "8000")),
             minimum_promise_dpd=int(os.getenv("MINIMUM_PROMISE_DPD", "1")),
+            max_ptp_window=int(os.getenv("MAX_PTP_WINDOW", "10")),
             usage_log_dir=os.getenv("USAGE_LOG_DIR", "output/usage"),
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             postgres_dsn=os.getenv("POSTGRES_DSN", ""),

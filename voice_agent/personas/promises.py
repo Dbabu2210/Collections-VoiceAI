@@ -23,6 +23,7 @@ from voice_agent.shared.numbers import (
     overdue_phrase,
     rupees,
     spoken_date,
+    spoken_rupees,
 )
 
 # After this many asks for a payment, asking again is not persistence, it is the
@@ -94,11 +95,14 @@ def _read_back(
 class PromisePolicy:
     """DPD gates eligibility; no amount, deadline, or settlement is invented."""
 
-    def __init__(self, minimum_dpd: int = 1) -> None:
-        """Accept a configurable positive DPD threshold for voluntary commitments."""
+    def __init__(self, minimum_dpd: int = 1, max_window: int = 10) -> None:
+        """Accept a positive DPD threshold and the days a payment date may be taken within."""
         if minimum_dpd < 1:
             raise ValueError("Promise-to-pay DPD threshold must be positive")
+        if max_window < 1:
+            raise ValueError("The promise window must be at least one day")
         self._minimum_dpd = minimum_dpd
+        self._max_window = max_window
 
     def guide(
         self,
@@ -112,6 +116,7 @@ class PromisePolicy:
         age = state.customer_age
         excluded = {
             Topic.ALREADY_PAID,
+            Topic.CASH_CLAIM,
             Topic.RETURNED_PAYMENT,
             Topic.SETTLEMENT,
             Topic.FRAUD,
@@ -124,6 +129,8 @@ class PromisePolicy:
             Topic.TRANSACTION,
             Topic.GOVERNMENT_COMPLAINT,
             Topic.THIRD_PARTY,
+            Topic.DISPUTE,
+            Topic.RESTRUCTURE_REQUEST,
         }
         if (
             state.collection_paused
@@ -137,6 +144,9 @@ class PromisePolicy:
             or evidence.outstanding_amount <= 0
         ):
             return None
+        # Asked on the previous turn and answered on this one, whatever the answer was.
+        answering_earlier = state.awaiting_earlier_date
+        state.awaiting_earlier_date = False
         if assessment.declines_proposal:
             state.pending_promise = None
             state.proposed_date = None
@@ -216,6 +226,27 @@ class PromisePolicy:
                 spoken_override=spoken if language in {"ta-IN", "en-IN"} else None,
                 then_note=PROMISE_NOTED_CLOSE.get(language),
             )
+        if (
+            answering_earlier
+            and assessment.proposed_date is None
+            and state.proposed_date is not None
+        ):
+            # They were asked once whether they could manage it earlier and did not name a
+            # nearer date. That is the date standing, not a promise withdrawn - so it is put
+            # back and read back now. Without this the turn falls through to asking how much
+            # they can pay all over again, and the date they already gave is lost.
+            # The span comes back with the date it belongs to. Set from an assessment that
+            # carries none, the read-back would name October fourteenth to a customer who
+            # said "one month" and never heard a date at all.
+            span = state.proposed_span or (None, None)
+            assessment = assessment.model_copy(
+                update={
+                    "proposed_date": state.proposed_date,
+                    "proposed_amount": assessment.proposed_amount or state.proposed_amount,
+                    "date_span_count": span[0],
+                    "date_span_unit": span[1],
+                }
+            )
         supplied = assessment.proposed_amount is not None or assessment.proposed_date is not None
         if supplied:
             state.promise_read_back = False
@@ -233,16 +264,20 @@ class PromisePolicy:
             balance = breakdown(evidence)
             if (
                 offered is not None
-                and not state.full_amount_pushed
+                and state.full_tries < 2
+                and not state.partial_fallback
                 and balance is not None
                 and offered <= balance.outstanding
-                and balance.remaining_after(offered) >= 1
+                and balance.full_payment - offered >= 1
             ):
-                # Once per call, before any read-back: see `_push_for_full`.
+                # Twice per call, before any read-back: see `_push_for_full`.
+                state.full_tries += 1
                 state.full_amount_pushed = True
                 state.awaiting_full_answer = True
                 state.pending_promise = None
-                return Guidance(self._push_for_full(evidence, state, offered, due, language))
+                return Guidance(
+                    self._push_for_full(evidence, state, offered, due, language, today)
+                )
             if amount is None and due is not None:
                 # A date on its own - "ஒரு 1 month ஆகும்" - is half a promise. The other half
                 # is asked for against that date, said back with the span it was said as, so
@@ -269,6 +304,24 @@ class PromisePolicy:
                 return Guidance(
                     "The proposed amount/date needs clarification. Do not record it "
                     "or change account terms. Ask a neutral clarification."
+                )
+            if due > today + timedelta(days=self._max_window) and not state.earlier_date_asked:
+                # One ask, and then their date stands. The window is what collection wants,
+                # not something the customer agreed to, and a second push for an earlier date
+                # is how somebody who was willing to pay gets talked out of the only date
+                # they actually have. Nothing is read back on this turn: there is no
+                # commitment to confirm until they have answered this.
+                state.earlier_date_asked = True
+                state.awaiting_earlier_date = True
+                state.pending_promise = None
+                return Guidance(
+                    "They can pay by "
+                    + spoken_date(due)
+                    + ", which is further out than collection would like. Ask once, politely, "
+                    "whether they could manage it any earlier. Do not name a date of your "
+                    "own, do not tell them that date is not allowed, and do not read a "
+                    "commitment back on this turn. Whatever they answer, that is the date - "
+                    "if they keep to theirs, it is taken as it is."
                 )
             state.pending_promise = PaymentPromise(amount, due)
             if not state.asks_reset:
@@ -316,48 +369,61 @@ class PromisePolicy:
             return self._nudge(evidence, state, language)
         return None
 
-    @staticmethod
     def _push_for_full(
+        self,
         evidence: AccountEvidence,
         state: ConversationState,
         offered: Decimal,
         due: Optional[date],
         language: str,
+        today: date,
     ) -> str:
-        """Return the one push for the whole balance that a part offer gets.
+        """Return this part offer's try for the full payment - the first or the second.
 
         A recorded call answered "கட்ட முடியாது" with "பரவாயில்ல" - that's fine - and the
-        brief is the opposite: collect as much as the customer can pay. So a part offer
-        is not read back at once. The customer hears, once, that the account is already
-        overdue and that it is affecting their CIBIL score, and is asked whether they can
-        pay it in full. A customer who keeps to their amount is read that amount back on
-        the next turn: this asks for more, it never refuses what they offered.
+        brief is the opposite: collect as much as the customer can pay. So a part offer is
+        not read back at once. Try 1 says that only the full EMI stops further charges and
+        asks for it by a date. Try 2 comes at it from another side: would family support, or
+        a later date, make the full payment possible? A customer who keeps to their amount
+        after both is read that amount back: this asks for more, it never refuses what they
+        offered.
         """
-        period = ""
-        if evidence.dpd is not None and not state.dpd_stated:
-            state.dpd_stated = True
-            period = " for " + overdue_phrase(evidence.dpd)
-        # Once a call: a refusal or a request for more time may already have made the point.
-        cibil, guard = " and that this is affecting their CIBIL score,", ""
-        if state.cibil_stated:
-            cibil, guard = ",", " " + CIBIL_ALREADY_SAID
-        state.cibil_stated = True
+        balance = breakdown(evidence)
+        full = balance.full_payment_name if balance is not None else "the full amount"
+        figure = spoken_rupees(balance.full_payment) if balance is not None else ""
         fine = '"பரவாயில்ல"' if language == "ta-IN" else '"that\'s okay" or "no problem"'
-        return (
+        opening = (
             "They offered "
             + rupees(offered)
             + (" by " + spoken_date(due) if due is not None else "")
+            + ", which is less than "
+            + full
+            + (" of " + figure if figure else "")
             + ". Do not accept it yet, and never tell them that amount is fine - no "
             + fine
-            + ". Say once, plainly, that the account is already overdue"
-            + period
-            + cibil
-            + " so paying the full amount is better for them. Then ask whether they can pay "
-            "the full amount"
-            + (" by that date" if due is not None else "")
-            + ". Do not repeat the balance figure, do not suggest a date, and never make it a "
-            "threat."
-            + guard
+            + ". "
+        )
+        if state.full_tries <= 1:
+            return (
+                opening
+                + "Explain once, plainly, that paying "
+                + full
+                + " is what stops further late charges being added to the account. Then "
+                "ask whether they can pay " + full + (" by that date" if due is not None
+                else ", and by what date") + ". Do not suggest a date, and never make it a "
+                "threat."
+            )
+        latest = spoken_date(today + timedelta(days=self._max_window))
+        return (
+            opening
+            + "They held to their amount once already, so do not repeat the point about "
+            "charges. Try a different angle, gently: ask whether support from family, or a "
+            "slightly later date - up to "
+            + latest
+            + " - would make "
+            + full
+            + " possible. One short question. If they still keep to their own amount after "
+            "this, it will be taken as it is."
         )
 
     def _nudge(

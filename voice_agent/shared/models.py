@@ -6,6 +6,7 @@ from enum import Enum
 from typing import List, Optional, Tuple
 
 from voice_agent.personas.models import (
+    Claim,
     ConversationState,
     DecisionAudit,
     PaymentPromise,
@@ -201,3 +202,7 @@ class CallOutcome:
     tool_calls: Tuple[ToolAudit, ...] = ()
     # The callback booked on this call, in IST, once the customer agreed to it.
     callback_at: Optional[datetime] = None
+    # What the customer asserted that only somebody off this call can check: a payment they
+    # say they made, cash they say an agent took, a bounce they say was technical, a waiver
+    # they asked for. Claims, not findings - the call never decides whether one is true.
+    claims: Tuple[Claim, ...] = ()

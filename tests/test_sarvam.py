@@ -720,6 +720,8 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
             gate=self.gate,
         )
         self.assertEqual(result, ["One moment, ", "no new payment yet."])
+        # The follow-up is told what was already said, so it does not say it again.
+        self.assertEqual(self.requests[1]["messages"][-2]["content"], "One moment, ")
 
     async def test_without_a_gate_a_tool_call_is_still_a_protocol_error(self) -> None:
         with self.assertRaises(ProviderError):

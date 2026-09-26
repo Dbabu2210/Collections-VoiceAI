@@ -135,12 +135,15 @@ class SarvamLanguageModel:
         while True:
             calls: Dict[int, Dict[str, str]] = {}
             finish: Optional[str] = None
+            # What this round has already put in the caller's ear.
+            spoken: List[str] = []
             # aclosing propagates barge-in to the round, which owns the SDK stream.
             # Without it a cancelled reply leaves the HTTP response open until GC.
             async with aclosing(self._round(payload, gate)) as rounds:
                 async for item in rounds:
                     if isinstance(item, str):
                         emitted = True
+                        spoken.append(item)
                         yield item
                     elif isinstance(item, tuple):
                         finish = item[1]
@@ -161,10 +164,13 @@ class SarvamLanguageModel:
                 )
                 for index, call in sorted(calls.items())
             ][:MAX_TOOL_CALLS_PER_ROUND]
+            # The text said before the action goes back with it. Sent as None, the next
+            # round never learned it had been spoken: a recorded call apologized for a
+            # wrong number, escalated, and then apologized and said goodbye all over again.
             payload.append(
                 {
                     "role": "assistant",
-                    "content": None,
+                    "content": "".join(spoken) or None,
                     "tool_calls": [
                         {
                             "id": call.id,

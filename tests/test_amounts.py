@@ -310,12 +310,16 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(guidance.spoken_override)
         self.assertIsNone(session.conversation.proposed_amount)
 
-    async def test_a_part_offer_is_pushed_once_then_answered_with_what_it_leaves(self) -> None:
+    async def test_a_part_offer_is_tried_twice_then_answered_with_what_it_leaves(self) -> None:
         session = self.session()
         pushed = await self.say("I can pay 5000 on 2026-12-01", session)
         turn = pushed.full_prompt.split("## This turn")[1].split("## Evidence")[0]
-        self.assertIn("CIBIL score", turn)
+        self.assertIn("further late charges", turn)
         self.assertIn("pay the full amount", turn)
+        self.assertNotIn("what that leaves", turn)
+        second = await self.say("Only 5000, that's all I can do", session)
+        turn = second.full_prompt.split("## This turn")[1].split("## Evidence")[0]
+        self.assertIn("support from family", turn)
         self.assertNotIn("what that leaves", turn)
         kept = await self.say("Only 5000, that's all I can do", session)
         turn = kept.full_prompt.split("## This turn")[1].split("## Evidence")[0]
@@ -332,10 +336,11 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(language=language):
                 session = self.session(language)
-                # The first offer of part is pushed for the full amount; keeping to it is
-                # what gets it read back.
-                await self.say("I can pay 5000 on 2026-12-01", session)
+                # A part offer gets two tries for the full amount; keeping to it through
+                # both is what gets it read back.
+                await self.say("I can pay 5000 in 3 days", session)
                 keeps = "அவ்வளவு தான் முடியும்" if language == "ta-IN" else "No, that's all I can pay"
+                await self.say(keeps, session)
                 guidance = await self.say(keeps, session)
                 assert guidance.spoken_override is not None
                 self.assertTrue(guidance.spoken_override.startswith(expected))
@@ -345,7 +350,7 @@ class SpokenAmountTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_remainder_under_a_rupee_is_not_worth_a_sentence(self) -> None:
         # The amount extractor reads whole rupees, so an offer of the full balance
         # leaves 40 paise. "That would leave zero point four zero rupees" is noise.
-        guidance = await self.say("I can pay 26524 on 2026-12-01", self.session())
+        guidance = await self.say("I can pay 26524 in 3 days", self.session())
         assert guidance.spoken_override is not None
         self.assertNotIn("would leave", guidance.spoken_override)
         # December is months off, which is asking for time: the one CIBIL reminder goes first.

@@ -433,6 +433,7 @@ class RaghuCallTests(unittest.IsolatedAsyncioTestCase):
         pushed = await ScenarioTests.say(service, session, "ஒரு ₹10,000 கட்ட முடியும்")
         self.assertIn("pay the full amount", turn_block(pushed))
         self.assertFalse(pushed.terminal, "It asked him a question; it cannot hang up")
+        await ScenarioTests.say(service, session, "அவ்வளவு தான் முடியும்")
         guidance = await ScenarioTests.say(service, session, "அவ்வளவு தான் முடியும்")
         block = turn_block(guidance)
         self.assertIn("Ask for the missing date only", block)
@@ -629,6 +630,8 @@ class CollectionSteeringTests(unittest.IsolatedAsyncioTestCase):
         await ScenarioTests.say(service, session, "I can pay 5000 in 3 days")
         stalled = await ScenarioTests.say(service, session, "hmm let me think")
         self.assertIn("the full amount or their own amount", turn_block(stalled))
+        second = await ScenarioTests.say(service, session, "No, only 5000")
+        self.assertIn("support from family", turn_block(second))
         kept = await ScenarioTests.say(service, session, "No, only 5000")
         self.assertTrue(kept.requests_promise_confirmation)
 
@@ -641,11 +644,14 @@ class CollectionSteeringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.conversation.proposed_amount, Decimal("5000"))
         self.assertIn("pay the full amount", turn_block(guidance))
 
-    async def test_a_part_offer_is_pushed_once_and_read_back_once_they_keep_to_it(self) -> None:
+    async def test_a_part_offer_is_tried_twice_and_read_back_once_they_keep_to_it(self) -> None:
         service, session = self.call("ta-IN")
         pushed = await ScenarioTests.say(service, session, "ஒரு ₹10,000 கட்ட முடியும், 10 நாள்ல")
-        self.assertIn("CIBIL score", turn_block(pushed))
+        self.assertIn("further late charges", turn_block(pushed))
         self.assertIsNone(pushed.spoken_override)
+        self.assertIsNone(session.conversation.pending_promise)
+        second = await ScenarioTests.say(service, session, "அவ்வளவு தான் முடியும்")
+        self.assertIn("support from family", turn_block(second))
         self.assertIsNone(session.conversation.pending_promise)
         kept = await ScenarioTests.say(service, session, "அவ்வளவு தான் முடியும்")
         self.assertTrue(kept.requests_promise_confirmation)
@@ -661,9 +667,14 @@ class CollectionSteeringTests(unittest.IsolatedAsyncioTestCase):
         yes = await ScenarioTests.say(
             service, session, "ஆமாம் sir, I think அது பண்ண முடியும்னு நினைக்கிறேன்."
         )
-        self.assertTrue(yes.requests_promise_confirmation)
-        assert yes.spoken_override is not None
-        self.assertIn("forty-eight thousand rupees", yes.spoken_override)
+        # Twelve days is past the promise window, so the full amount they have just agreed
+        # to is held for one ask about an earlier date before anything is read back.
+        self.assertFalse(yes.requests_promise_confirmation)
+        self.assertIn("could manage it any earlier", yes.turn)
+        kept = await ScenarioTests.say(service, session, "இல்ல sir, அதே date-ல தான் முடியும்")
+        self.assertTrue(kept.requests_promise_confirmation)
+        assert kept.spoken_override is not None
+        self.assertIn("forty-eight thousand rupees", kept.spoken_override)
 
     async def test_agreeing_to_the_full_amount_reads_back_the_whole_balance(self) -> None:
         service, session = self.call("ta-IN")

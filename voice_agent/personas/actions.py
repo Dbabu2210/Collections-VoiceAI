@@ -201,6 +201,25 @@ class ActionGate:
         if state.third_party and name not in _PAUSE_SAFE | {"schedule_callback"}:
             return self._refuse(name, "Refused. The person on the line is not the customer.")
         if name == "send_payment_link":
+            # Once only. A link the customer declined, or one that did not work for them, is
+            # not an invitation to send another: the call policy offers it a single time and
+            # keeps whatever date they gave, so a second send is the model pushing.
+            # A customer paying at the branch, in cash or through a visit has said how they
+            # will pay, and a link on top of that is a second way being pushed at them.
+            if state.visit_mode:
+                return self._refuse(
+                    name,
+                    "Refused. The customer will pay in person, which is noted. Do not send or "
+                    "offer a payment link; their date still stands.",
+                )
+            if state.link_sent:
+                return self._refuse(
+                    name,
+                    "Refused. A payment link has already been sent on this call. Do not send "
+                    "another and do not offer one again. Any date they have given still "
+                    "stands; say what happens next instead.",
+                )
+            state.link_sent = True
             return self._allow(name, {"payment_link": tool.send_payment_link(account)})
         if name == "check_payment":
             # False means "no new payment seen", never "the customer did not pay".

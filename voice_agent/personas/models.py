@@ -61,6 +61,44 @@ class Topic(str, Enum):
     # They asked something of their own. Not a topic so much as a direction: this turn
     # owes them an answer, and it is not a turn on which to push for a payment.
     CUSTOMER_QUESTION = "customer_question"
+    # "The balance was there and your debit failed", "NACH bounce ஆயிடுச்சு": the money was
+    # in the account and the collection attempt is what went wrong. Not a returned payment -
+    # nothing left their account - and handled the opposite way: a returned payment stands
+    # the ask aside pending verification, while this one is acknowledged and the EMI still
+    # asked for, because there is nothing to verify and nothing they owe an explanation for.
+    TECHNICAL_BOUNCE = "technical_bounce"
+    # "I cancelled the mandate", "mandate change ஆயிடுச்சு". The standing instruction itself
+    # is broken, so next month's debit fails too whatever is paid today. Recorded for someone
+    # to fix, which is not something this call can promise.
+    MANDATE_ISSUE = "mandate_issue"
+    # "I gave the cash to your agent", "collector-கிட்ட கொடுத்துட்டேன்": a payment claim that
+    # no bank record can confirm or deny. Never disputed on the call - the agent has no way
+    # to know - and never treated as a payment either.
+    CASH_CLAIM = "cash_claim"
+    # "Can you waive the bounce charge?" - a charge, not the debt. Distinct from SETTLEMENT,
+    # which asks for part of what is owed to be written off, and answered the opposite way:
+    # nothing is approved, but the ask costs them nothing and the EMI is still asked for.
+    CHARGE_WAIVER = "charge_waiver"
+    # "I didn't know it bounced", "balance குறைவா இருந்துச்சு". Not an objection at all, only
+    # somebody who has not been told. Explained once, plainly, and then asked.
+    UNAWARE = "unaware"
+    # "I'll pay at the branch", "cash-ஆ கட்டுறேன்", "send someone to collect it": a payment
+    # to be made in person, not one already made - that is CASH_CLAIM. Taken as a promise
+    # with its date and mode, and the mode logged as a visit request. Never a link offer.
+    PAY_IN_PERSON = "pay_in_person"
+    # Restructuring, an EMI date change, a moratorium or a foreclosure. None of it can be
+    # decided on this call, so it is logged for the lender and the call ends on a callback.
+    RESTRUCTURE_REQUEST = "restructure_request"
+    # "The amount is wrong", "these charges are not correct", "I was mis-sold this loan".
+    # Acknowledged and never argued with: its nature is taken down and an executive calls
+    # back. Distinct from ACCOUNT_MISMATCH, which is the digits, and CHARGE_WAIVER, which
+    # asks for a charge to be dropped without saying it is wrong.
+    DISPUTE = "dispute"
+    # "This looks like a fraud number", "who gave you my number?": the customer suspects
+    # this call, not their account. Not FRAUD, which is fraud on the account, and never a
+    # wrong number - a recorded call apologized for dialling the wrong person and hung up
+    # on the right one.
+    SUSPECTS_SCAM = "suspects_scam"
 
 
 class Assessment(BaseModel):
@@ -224,6 +262,21 @@ class ToolAudit:
 
 
 @dataclass(frozen=True)
+class Claim:
+    """Something the customer asserted that only somebody off this call can check.
+
+    A claim is not a finding. "I paid at the branch on Tuesday" and "your agent took the
+    cash" are recorded exactly as claims, with whatever detail the customer gave, because
+    the call has no way to confirm either and disputing one on the phone is how a genuine
+    payer is told they are lying. `kind` names who needs to look at it; `detail` carries
+    what they said, in their words.
+    """
+
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True)
 class DecisionAudit:
     """Record the selected handling policy and evidence source for each caller turn."""
 
@@ -314,6 +367,51 @@ class ConversationState:
     asks_restarted: bool = False
     # How many times the greeting has been said again because nobody heard it the first time.
     opening_repeats: int = 0
+    # What the customer asserted on this call, for whoever picks the account up next. A
+    # list rather than a flag, because one call can carry several: a bounce they say was
+    # technical, a mandate that needs fixing, and a waiver they asked for on top.
+    claims: List[Claim] = field(default_factory=list)
+    # How many details a paid claim has been asked for - the date, then the mode, then the
+    # reference, one per turn. Three is the whole of it; a customer who has run out of
+    # answers before that ends it sooner.
+    claim_asks: int = 0
+    # Which claim the call is taking down, latched so the turns after the claim -
+    # "it was the fifth", a reference number - continue it instead of being read as
+    # a fresh negotiation. Empty whenever no claim is being taken down.
+    claim_kind: str = ""
+    # Set once a payment date beyond the promise window has had its one ask for an earlier
+    # one. After that the best date they offer is taken, whatever it is.
+    earlier_date_asked: bool = False
+    # Set on the turn that question is asked and read on the next one only, so that only
+    # the reply to it can be read as keeping to the date already given: a plain "no" to
+    # an earlier date is not a refusal to pay, it is the date standing.
+    awaiting_earlier_date: bool = False
+    # Set once a payment link has been offered, so a declined offer is never made twice.
+    link_offered: bool = False
+    # Set by ActionGate once a link has actually been sent. Separate from the offer
+    # above, which is set when the turn is told to make it: one flag for both would
+    # have the gate refuse the very send it had just asked for.
+    link_sent: bool = False
+    # How many times a part offer has been asked to become the full payment: Try 1 is the
+    # charges, Try 2 is family support or a later date. After two their amount is taken.
+    full_tries: int = 0
+    # Set once hardship has run its three loops without a date for the full payment. From
+    # then on a part payment is what is asked for, and one offered is taken without a try.
+    partial_fallback: bool = False
+    # How many hardship loops have been spoken: empathy and a date, then the charges and
+    # the credit impact, then any date inside the window. Latched while it is under three.
+    hardship_loops: int = 0
+    # How many of those loops were answered with a flat no. Two is an answer: the third
+    # loop is skipped and the call moves to asking what part they can manage.
+    hardship_noes: int = 0
+    # How they will pay in person - "branch", "cash" or "field_visit" - once they say so.
+    # Latched so the date that follows is read as that payment's date, and no link is sent.
+    visit_mode: str = ""
+    # Set once a dispute with no stated nature has been asked what exactly seems wrong.
+    dispute_asked: bool = False
+    # Set once a customer who suspected the call was a scam has been told who is calling
+    # and how to check. Still suspicious after that, the call ends politely.
+    scam_reassured: bool = False
     # What the last reply spent - asks, once-per-call facts, the repeated greeting - as it
     # stood before that reply, put back when the reply never reached the transcript.
     unheard_restore: Dict[str, Any] = field(default_factory=dict)

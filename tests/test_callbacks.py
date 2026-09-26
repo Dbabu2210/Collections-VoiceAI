@@ -349,7 +349,15 @@ class RecordedCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("customer_question", call.state.audit[-1].topics)
         pushed = await call.say("ஒரு 10000 கட்டுறேன்")
         self.assertIn("pay the full amount", pushed.turn)
-        read_back = await call.say("அவ்வளவு தான் முடியும்")
+        await call.say("அவ்வளவு தான் முடியும்")
+        earlier = await call.say("அவ்வளவு தான் முடியும்")
+        # A month out is past the promise window, so it is asked about once - and nothing is
+        # read back on that turn, because there is no commitment to confirm until they answer.
+        self.assertIn("could manage it any earlier", earlier.turn)
+        self.assertFalse(earlier.requests_promise_confirmation)
+        read_back = await call.say("இல்ல சார், அதுக்கு முன்னாடி முடியாது")
+        # Their own month, kept: the span survives the extra turn, so they still hear the
+        # words they said rather than a date they never named.
         self.assertIn("one month-ல, அதாவது October fourteenth-க்குள்ள", read_back.spoken_override or "")
         # Set by the orchestrator once the read-back has been spoken.
         call.state.promise_read_back = read_back.requests_promise_confirmation
@@ -362,51 +370,52 @@ class RecordedCallTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(call.state.disposition, "promise_to_pay_confirmed")
 
-    async def test_a_time_said_once_is_booked_and_the_cibil_point_is_made_once(self) -> None:
+    async def test_a_paid_claim_is_taken_down_one_detail_a_turn_and_closes(self) -> None:
         """`output/demo/2ddc80dcb9c041ed9b05c90942b882a5.json`, at the minute it was made.
 
-        The customer asked for time to arrange the money and heard nothing about what the
-        overdue was doing. Then "11-க்கு கூப்பிடுங்க" was asked back as "காலைல eleven-க்கு call
-        பண்ணலாமா?" before it was booked, and every time was said as "eleven-க்கு", which the
-        voice read as "eleven ku".
+        The customer said four times that he had already paid fifty thousand rupees, and the
+        call asked him for money again every time - "நான் இப்ப கட்டிட்டேன்னு சொல்றேனே திருப்பி
+        நீங்க கேட்டீங்கன்னா எப்படி sir பண்றது". A paid claim is now taken down one detail a
+        turn - the date, then the mode, then the reference - and the call closes the moment a
+        turn brings nothing back, instead of pushing on to a payment and then a callback.
+
+        The rest of this recording's lessons live elsewhere now that the call ends here: the
+        CIBIL point being made once to somebody asking for time is `CibilReminderTests`, and
+        the time being asked back before it is booked is `test_a_time_named_with_the_day_is
+        _booked_as_said` and the slot tables above.
         """
         call = Call("ta-IN", datetime(2026, 9, 16, 0, 34, tzinfo=IST))
-        for said in (
-            "ஆமாம் sir சொல்லுங்க sir",
-            "சார் நான் already ₹50,000 pay பண்ணிட்டேன் சார்.",
-            "அது வந்து 10 days back பண்ணேன் சார். ஒரு UPI Google Pay-ல பண்ணிருந்தேன்.",
-            "அது இல்ல சார் என்கிட்ட நான் மறந்துட்டேன் அது என்கிட்ட tension-ல மறந்துட்டேன்.",
-            "சார் நான்தான் ₹50,000 கட்டிட்டேன்னு சொன்னேனே சார்.",
-            "Okay sir ஆனா நான் இப்ப கட்டிட்டேன்னு சொல்றேனே திருப்பி நீங்க கேட்டீங்கன்னா எப்படி sir பண்றது",
-        ):
-            earlier = await call.say(said)
-            self.assertNotIn("CIBIL", earlier.turn)
-        asked = await call.say(
-            "இப்போ எனக்கு தெரியல சார் நான் கொஞ்சம் arrange பண்ணனும் காசு arrange மட்டும் தான் "
-            "சொல்ல முடியும் நீங்க call back பண்றீங்களா எனக்கு"
-        )
-        self.assertEqual(
-            asked.spoken_override,
-            CIBIL_REMINDER["ta-IN"]
-            + " எங்க சக ஊழியர் உங்கள திரும்ப call பண்ணுவாங்க. எந்த நாள், என்ன time-ல call பண்ணலாம்?",
-        )
-        times = await call.say("1 வாரம் கழிச்சு கூப்பிடுங்க சார்.")
-        self.assertEqual(
-            times.spoken_override,
-            "சரி. Wednesday, September twenty-third அன்னைக்கு உங்கள காலைல eleven o'clock-ஆ, "
-            "இல்ல சாயங்காலம் five o'clock-ஆ, எப்போ call பண்ணலாம்?",
-        )
-        booked = await call.say("11-க்கு கூப்பிடுங்க.")
-        self.assertTrue(booked.terminal)
-        self.assertEqual(booked.spoken_override, CALLBACK_NOTED["ta-IN"])
-        self.assertEqual(
-            booked.then_note,
-            "Wednesday, September twenty-third, காலைல eleven o'clock-க்கு எங்க சக ஊழியர் உங்கள "
-            "call பண்ணுவாங்க. நன்றி!",
-        )
-        self.assertEqual(call.state.callback_booked, datetime(2026, 9, 23, 11, 0, tzinfo=IST))
-        for line in (times.turn, booked.turn, times.spoken_override or "", booked.then_note or ""):
-            self.assertNotIn("CIBIL", line)
+        opening = await call.say("ஆமாம் sir சொல்லுங்க sir")
+        self.assertNotIn("CIBIL", opening.turn)
+        claim = await call.say("சார் நான் already ₹50,000 pay பண்ணிட்டேன் சார்.")
+        self.assertFalse(claim.terminal)
+        self.assertEqual(call.state.disposition, "payment_verification_required")
+        self.assertIn("do not ask them to pay again", claim.turn)
+        self.assertIn("what date they paid", claim.turn)
+        # The fifty thousand he says he paid is not an offer of fifty thousand. A live call
+        # was told to say what that amount "would leave" on the turn asking when he paid it.
+        self.assertNotIn("They have offered", claim.turn)
+        mode = await call.say("அது வந்து 10 days back பண்ணேன் சார். ஒரு UPI Google Pay-ல பண்ணிருந்தேன்.")
+        self.assertFalse(mode.terminal)
+        self.assertIn("how they paid", mode.turn)
+        # "I paid by UPI" is how he paid, not a request for a link.
+        self.assertNotIn("payment link", mode.turn)
+        closed = await call.say("அது இல்ல சார் என்கிட்ட நான் மறந்துட்டேன் அது என்கிட்ட tension-ல மறந்துட்டேன்.")
+        # He has run out of answers, so the asking stops rather than reaching for a third.
+        self.assertTrue(closed.terminal)
+        self.assertIn("will be checked against the bank record", closed.turn)
+        self.assertIn("Never say the payment is missing", closed.turn)
+        self.assertTrue(call.state.collection_paused)
+        # Nothing about his credit, on any turn: a CIBIL warning beside a disputed payment is
+        # pressure, and this call is not in a position to say the payment did not happen.
+        for guidance in (opening, claim, mode, closed):
+            self.assertNotIn("CIBIL", guidance.turn)
+            self.assertNotIn("CIBIL", guidance.spoken_override or "")
+        # One record for whoever reconciles it, carrying the answers in the order given.
+        self.assertEqual([claim.kind for claim in call.state.claims], ["claims_paid"])
+        detail = call.state.claims[0].detail
+        self.assertIn("₹50,000 pay பண்ணிட்டேன்", detail)
+        self.assertIn("UPI Google Pay", detail)
 
 
 class ArrangingTests(unittest.IsolatedAsyncioTestCase):

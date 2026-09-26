@@ -59,6 +59,32 @@ class Balance:
     minimum_due: Optional[Decimal] = None
     total_overdue: Optional[Decimal] = None
     emi: Optional[Decimal] = None
+    # A credit card has no instalment, so "full payment" on one is the whole balance.
+    card: bool = False
+
+    @property
+    def full_payment(self) -> Decimal:
+        """Return what "the full payment" means on this account, never above the balance.
+
+        On a loan it is the instalment - the full EMI a part offer is asked to become - and
+        the total overdue where no EMI was supplied. On a card, which has no instalment, it
+        is the whole outstanding balance.
+        """
+        if self.card:
+            return self.outstanding
+        figure = self.emi if self.emi is not None else self.total_overdue
+        if figure is None or figure <= 0:
+            return self.outstanding
+        return min(figure, self.outstanding)
+
+    @property
+    def full_payment_name(self) -> str:
+        """Return the words for that figure: "the full EMI" or "the full amount"."""
+        if not self.card and self.emi is not None and self.emi > 0:
+            return "the full EMI"
+        if not self.card and self.total_overdue is not None and self.total_overdue > 0:
+            return "the full overdue amount"
+        return "the full amount"
 
     def remaining_after(self, payment: Decimal) -> Decimal:
         """Return what would still be owed after a payment, never below zero."""
@@ -115,6 +141,9 @@ class Balance:
             if amount is not None:
                 values[label] = str(amount)
                 values[label + "_spoken"] = spoken_rupees(amount)
+        # What a part offer is asked to become, and what a hardship date is taken against.
+        values["full_payment"] = str(self.full_payment)
+        values["full_payment_spoken"] = spoken_rupees(self.full_payment)
         if offered is not None:
             values["customer_offered"] = str(_rupees(offered))
             values["customer_offered_spoken"] = spoken_rupees(offered)
@@ -168,7 +197,9 @@ def breakdown(evidence: AccountEvidence) -> Optional[Balance]:
         "total_overdue": _optional(evidence.total_overdue),
         "emi": _optional(evidence.emi_amount),
     }
+    product = evidence.customer.product if evidence.customer is not None else None
+    card = bool(product) and "card" in (product or "").lower()
     principal = evidence.principal_amount
     if principal is None or principal <= 0 or principal > total:
-        return Balance(total, **named)
-    return Balance(total, _rupees(principal), _rupees(total - principal), **named)
+        return Balance(total, **named, card=card)
+    return Balance(total, _rupees(principal), _rupees(total - principal), **named, card=card)

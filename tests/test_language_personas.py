@@ -184,7 +184,8 @@ class PersonaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_handling_is_recomputed_each_turn(self) -> None:
         session = self.session()
-        self.analyzer.assessment = Assessment(topics=[Topic.HARDSHIP])
+        # A lost phone, not a hardship: hardship is a three-loop tree and stays latched.
+        self.analyzer.assessment = Assessment(topics=[Topic.LOST_PHONE])
         await self.service.guide(session)
         self.assertEqual(session.conversation.persona, "hardship_support")
         self.analyzer.assessment = Assessment(topics=[Topic.GENERAL])
@@ -313,7 +314,9 @@ class PersonaTests(unittest.IsolatedAsyncioTestCase):
         await service.guide(session)
         self.assertIsNone(session.conversation.pending_promise)
         await self.service.guide(session)
-        # A part offer is pushed for the full amount once; said again, it is read back.
+        # A part offer gets two tries for the full amount; said a third time, it is read back.
+        self.assertIsNone(session.conversation.pending_promise)
+        await self.service.guide(session)
         self.assertIsNone(session.conversation.pending_promise)
         await self.service.guide(session)
         self.assertIsNotNone(session.conversation.pending_promise)

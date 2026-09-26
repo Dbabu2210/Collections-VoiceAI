@@ -176,6 +176,7 @@ class CallManager(ABC):
             case_id=request.case_id,
             tool_calls=tuple(session.conversation.tool_audit),
             callback_at=session.conversation.callback_booked,
+            claims=tuple(session.conversation.claims),
         )
         usage.interrupted_turns = session.interrupted_turns
         usage.finish(outcome.status.value, outcome.disposition, error_code or "")

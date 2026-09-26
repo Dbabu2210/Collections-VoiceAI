@@ -117,6 +117,7 @@ class AgentRuntime:
             analyzer,
             self._evidence,
             minimum_promise_dpd=settings.minimum_promise_dpd,
+            max_ptp_window=settings.max_ptp_window,
             agent_name=settings.agent_name,
         )
         return AgentManager(

@@ -521,6 +521,9 @@ class Orchestrator:
                 in {
                     "specialist_review_required",
                     "account_verification_required",
+                    # Cash the bank never saw needs a person to check it against the agent,
+                    # and a fraud check that closed as COMPLETED is a fraud check nobody runs.
+                    "field_collection_reconciliation",
                 }
                 else CallStatus.COMPLETED
             )

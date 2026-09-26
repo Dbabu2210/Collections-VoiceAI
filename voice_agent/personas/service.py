@@ -8,6 +8,7 @@ policy, and the per-turn audit trail.
 
 import json
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set
 
@@ -18,6 +19,7 @@ from voice_agent.personas.assessment import (
     affirms,
     asks_for_time,
     declines_identity,
+    dispute_nature,
     handing_over,
     holds_offer,
     means_to_pay,
@@ -25,6 +27,9 @@ from voice_agent.personas.assessment import (
     mentions_paying,
     offers_full,
     presence_only,
+    says_no,
+    visit_mode,
+    withholds_detail,
 )
 from voice_agent.personas.callbacks import (
     CallbackPolicy,
@@ -39,6 +44,7 @@ from voice_agent.personas.evidence import EvidenceStore
 from voice_agent.personas.models import (
     AccountEvidence,
     Assessment,
+    Claim,
     ConversationState,
     DecisionAudit,
     Guidance,
@@ -64,7 +70,12 @@ from voice_agent.personas.spoken import (
 from voice_agent.shared.language import language_name, select_language
 from voice_agent.shared.models import CallSession, Role
 from voice_agent.shared.pronunciation import for_speech
-from voice_agent.shared.numbers import balance_phrase, overdue_phrase, spoken_rupees
+from voice_agent.shared.numbers import (
+    balance_phrase,
+    overdue_phrase,
+    spoken_date,
+    spoken_rupees,
+)
 
 # Past this many days overdue the figure is worth stating once during a deflection.
 # It is a disclosure threshold, not a collection tactic: below it the number adds
@@ -117,6 +128,13 @@ _NO_CIBIL_REMINDER = frozenset(
         Topic.REFUSAL,
         Topic.HARDSHIP,
         Topic.HELPLESSNESS,
+        Topic.TECHNICAL_BOUNCE,
+        Topic.MANDATE_ISSUE,
+        Topic.CASH_CLAIM,
+        Topic.CHARGE_WAIVER,
+        Topic.DISPUTE,
+        Topic.RESTRUCTURE_REQUEST,
+        Topic.SUSPECTS_SCAM,
         Topic.FRUSTRATION,
         Topic.ALREADY_PAID,
         Topic.TRANSACTION,
@@ -185,6 +203,14 @@ _SPENT = (
     "dpd_stated",
     "opening_repeats",
     "cibil_stated",
+    "claim_asks",
+    "link_offered",
+    "earlier_date_asked",
+    "full_tries",
+    "hardship_loops",
+    "hardship_noes",
+    "partial_fallback",
+    "dispute_asked",
 )
 
 
@@ -233,12 +259,12 @@ def reread(
         and not assessment.declines_proposal
     )
     if waiting and balance is not None and offers_full(text):
-        update["proposed_amount"] = balance.outstanding
+        update["proposed_amount"] = balance.full_payment
     elif waiting and holds_offer(text):
         update["proposed_amount"] = state.proposed_amount
     elif waiting and balance is not None and affirms(text):
         # A recorded call answered "ஆமாம் sir, I think அது பண்ண முடியும்னு நினைக்கிறேன்".
-        update["proposed_amount"] = balance.outstanding
+        update["proposed_amount"] = balance.full_payment
     if update.get("proposed_amount", assessment.proposed_amount) is not None:
         update["topics"] = [topic for topic in assessment.topics if topic is not Topic.REFUSAL]
     elif callback:
@@ -246,7 +272,147 @@ def reread(
             topic for topic in assessment.topics if topic is not Topic.PROMISE_TO_PAY
         ]
         update.update(proposed_date=None, date_span_count=None, date_span_unit=None)
+    # Topics the new signals supersede, dropped so one turn reaches one handling. The chain
+    # below is ordered and would route these correctly on its own, but `PromisePolicy` reads
+    # the topics itself and stands aside for a returned payment or a settlement - so leaving
+    # either in place routes the turn right and still silences the payment ask, which is the
+    # one thing a technical bounce and a charge waiver must not do.
+    current = update.get("topics", assessment.topics)
+    superseded: Set[Topic] = set()
+    if Topic.TECHNICAL_BOUNCE in current or Topic.MANDATE_ISSUE in current:
+        superseded |= {Topic.RETURNED_PAYMENT, Topic.TRANSACTION}
+    if Topic.CHARGE_WAIVER in current:
+        superseded.add(Topic.SETTLEMENT)
+    # "I gave the cash to your agent" is a claim about the past, never a visit to arrange.
+    if Topic.CASH_CLAIM in current or Topic.ALREADY_PAID in current:
+        superseded.add(Topic.PAY_IN_PERSON)
+    # "These charges are wrong, remove them" says the charge should never have been there:
+    # a dispute, taken down for an executive, not a waiver request or a settlement.
+    if Topic.DISPUTE in current:
+        superseded |= {Topic.CHARGE_WAIVER, Topic.SETTLEMENT}
+    # "Fraud number" is the call suspected, not fraud on the account.
+    if Topic.SUSPECTS_SCAM in current:
+        superseded.add(Topic.FRAUD)
+    if superseded:
+        update["topics"] = [topic for topic in current if topic not in superseded]
     return assessment.model_copy(update=update) if update else assessment
+
+
+# The claim topics, and which claim each one is taken down as. A cash claim is read first
+# because "I gave it to your agent" matches ALREADY_PAID too, and the two go to different
+# people: one to whoever reconciles the bank record, one to whoever checks the agent.
+_CLAIM_TOPICS = (
+    (Topic.CASH_CLAIM, "cash_claim"),
+    (Topic.ALREADY_PAID, "claims_paid"),
+    (Topic.TRANSACTION, "claims_paid"),
+    (Topic.RETURNED_PAYMENT, "claims_paid"),
+)
+# What each claim is asked for, one per turn, in this order. Three questions fired at
+# somebody who has just said they paid reads as an interrogation, and the prompt allows one
+# question a turn anyway, so the order is the schedule.
+_CLAIM_DETAILS = {
+    "claims_paid": (
+        "what date they paid",
+        "how they paid - bank transfer, the app, UPI, cash at a branch",
+        "the payment reference, and that a masked or partial one is fine",
+    ),
+    "cash_claim": (
+        "who took the cash",
+        "what date they handed it over",
+        "what receipt or acknowledgement they were given for it",
+    ),
+}
+# Said on the turn a claim stops being asked about. Neither promises an outcome, and
+# neither says the payment is missing: absence from a supplied snapshot is not proof.
+_CLAIM_LEAD = {
+    "claims_paid": (
+        "They say a payment was already made. Take that at face value on this call: do not "
+        "dispute it, do not tell them it is missing, and do not ask them to pay again."
+    ),
+    "cash_claim": (
+        "They say they handed cash to somebody collecting for the bank. Take that at face "
+        "value: do not dispute it, do not suggest it was never passed on, and do not ask "
+        "them to pay again."
+    ),
+}
+_CLAIM_CLOSE = {
+    "claims_paid": (
+        "You have what they can tell you. Thank them, say once that the payment will be "
+        "checked against the bank record and that a colleague will confirm it, and end the "
+        "call. Never say the payment is missing, was not received, or does not exist, and "
+        "do not ask them to pay again."
+    ),
+    "cash_claim": (
+        "You have what they can tell you. Thank them, say once that it will be checked with "
+        "the agent and confirmed back to them, and end the call. Do not dispute it, do not "
+        "suggest the agent kept it, and do not ask them to pay again."
+    ),
+}
+
+
+# What takes a latched visit out of its tree: the customer has moved on to something else.
+_LEAVES_THE_TREE = frozenset(
+    {
+        Topic.REFUSAL,
+        Topic.HARDSHIP,
+        Topic.DELAY_REQUEST,
+        Topic.RESTRUCTURE_REQUEST,
+        Topic.DISPUTE,
+        Topic.FRUSTRATION,
+    }
+)
+# The topics a commitment inside the hardship loop replaces.
+_HARDSHIP_FAMILY = frozenset(
+    {Topic.HARDSHIP, Topic.REFUSAL, Topic.DELAY_REQUEST, Topic.HELPLESSNESS}
+)
+
+
+def claim_kind(topics: Set[Topic]) -> str:
+    """Return which claim this turn's topics amount to, or "" for none of them."""
+    for topic, kind in _CLAIM_TOPICS:
+        if topic in topics:
+            return kind
+    return ""
+
+
+def record_claim(state: ConversationState, kind: str, detail: str) -> None:
+    """Add what the customer said to this call's claim of that kind, one record per kind.
+
+    Each turn adds a line rather than a new record, so whoever picks the account up reads
+    the answers in the order they were given instead of reassembling them from separate
+    rows. A claim is never a finding: this stores what was said, not whether it is true.
+    """
+    detail = detail.strip()
+    for index, claim in enumerate(state.claims):
+        if claim.kind == kind:
+            if detail and detail not in claim.detail:
+                state.claims[index] = replace(claim, detail=claim.detail + " | " + detail)
+            return
+    state.claims.append(Claim(kind, detail))
+
+
+def claim_turn(state: ConversationState, kind: str, said_now: str) -> str:
+    """Take down one more detail of a claim; return "" once there is nothing left to ask.
+
+    An empty return is the turn that closes the call. The asking stops the moment a reply
+    brings nothing back - "I don't remember", a filler - because a customer who cannot find
+    a three-week-old reference is the ordinary case and not a suspect, and because the one
+    thing this call must never do is tell somebody who paid that they did not.
+    """
+    record_claim(state, kind, said_now)
+    spent = state.claim_asks
+    state.claim_asks += 1
+    if spent and withholds_detail(said_now):
+        return ""
+    detail = _CLAIM_DETAILS[kind][spent] if spent < len(_CLAIM_DETAILS[kind]) else ""
+    if not detail:
+        return ""
+    return (
+        _CLAIM_LEAD[kind]
+        + " Ask only for "
+        + detail
+        + ", in one short question, and nothing else."
+    )
 
 
 def close_with_a_callback() -> str:
@@ -274,6 +440,7 @@ class PersonaService:
         analyzer: TurnAnalyzer,
         evidence: EvidenceStore,
         minimum_promise_dpd: int = 1,
+        max_ptp_window: int = 10,
         agent_name: str = AGENT_NAME,
     ) -> None:
         """Accept an analyzer, evidence, and the agent's name; validate the DPD threshold."""
@@ -282,7 +449,8 @@ class PersonaService:
         self._agent_name = agent_name
         if minimum_promise_dpd < 1:
             raise ValueError("Promise-to-pay eligibility requires a positive DPD threshold")
-        self._promises = PromisePolicy(minimum_promise_dpd)
+        self._promises = PromisePolicy(minimum_promise_dpd, max_ptp_window)
+        self._window = max_ptp_window
         self._callbacks = CallbackPolicy()
 
     def actions(self, session: CallSession) -> ActionGate:
@@ -397,6 +565,66 @@ class PersonaService:
             )
         )
         assessment = reread(assessment, state, balance, said_now, answering_full, callback_turn)
+        # The two decision trees that run across turns: paying in person, and hardship.
+        # A claim outranks both, because "I gave the cash to your agent" and "I already
+        # paid, I lost my job" are about a payment the call cannot see.
+        current = set(assessment.topics)
+        claiming = bool(
+            state.claim_kind
+            or claim_kind(current)
+            or current & {Topic.TECHNICAL_BOUNCE, Topic.MANDATE_ISSUE}
+        )
+        promise_open = (
+            state.confirmed_promise is not None
+            or state.pending_promise is not None
+            or state.promise_read_back
+        )
+        visiting = (
+            not claiming
+            and not promise_open
+            and not callback_turn
+            and (
+                Topic.PAY_IN_PERSON in current
+                or (bool(state.visit_mode) and not current & _LEAVES_THE_TREE)
+            )
+        )
+        struggling = (
+            not claiming
+            and not promise_open
+            and not visiting
+            and not callback_turn
+            and not state.partial_fallback
+            and (
+                Topic.HARDSHIP in current
+                or (0 < state.hardship_loops and state.proposed_date is None)
+            )
+        )
+        if (visiting or struggling) and balance is not None:
+            # A date said inside either tree is the date of the full payment: the branch
+            # visit is for the EMI, and every hardship loop asks when the full EMI can be
+            # paid. Without this the promise policy would ask "how much?" of a customer who
+            # has just committed, and the tree would have to start over.
+            if (
+                assessment.proposed_date is not None
+                and assessment.proposed_amount is None
+                and state.proposed_amount is None
+            ):
+                assessment = assessment.model_copy(
+                    update={"proposed_amount": balance.full_payment}
+                )
+        if struggling and (
+            assessment.proposed_amount is not None or assessment.proposed_date is not None
+        ):
+            # A commitment inside the loop ends the loop. The hardship words stood the
+            # promise policy aside, so they go, and the amount and date are read back.
+            struggling = False
+            assessment = assessment.model_copy(
+                update={
+                    "topics": [
+                        topic for topic in assessment.topics if topic not in _HARDSHIP_FAMILY
+                    ]
+                }
+            )
         # The transport-side check runs first and knows which language the call was
         # already in, which is what tells a request apart from a complaint about the
         # language being spoken. This path only covers what that one missed, so it
@@ -416,7 +644,16 @@ class PersonaService:
         # Set where this turn is built on asking how much they can pay, which the rule
         # against repeating the previous question must not then forbid.
         reasks = False
-        pushed_before = state.full_amount_pushed
+        # Set by a tree branch that owns the whole turn - asking a hardship loop's question,
+        # a visit's date, what a dispute is about - so the promise ladder, the balance and
+        # the link offer do not add a second question to it.
+        hold_money = False
+        tries_before = state.full_tries
+        full_words = (
+            balance.full_payment_name + " of " + spoken_rupees(balance.full_payment)
+            if balance is not None
+            else "the full amount"
+        )
         named = evidence.customer is not None
         # Somebody else answering for the customer. Before the opening's identity question
         # has been answered, a reply that opens on "இல்ல" says so as plainly as "I'm his
@@ -533,6 +770,33 @@ class PersonaService:
                 spoken = wait
             else:
                 spoken = when
+        elif Topic.SUSPECTS_SCAM in topics:
+            # They think this call is a scam. A recorded call heard "fraud number" as a
+            # wrong number, apologized, escalated, apologized again and said goodbye twice -
+            # to the account holder. The first time, they are told plainly who is calling
+            # and how to check; still suspicious after that, the call ends politely.
+            handling = "careful_verifier"
+            hold_money = True
+            if not state.scam_reassured:
+                state.scam_reassured = True
+                instructions.append(
+                    "They suspect this call is a scam, or ask who gave you their number. "
+                    "This is not a wrong number: do not apologize for calling, do not end "
+                    "the call, and do not call any action. In one or two short sentences, "
+                    "say plainly that you are the bank's AI assistant calling about their "
+                    "account, that this is the number registered with the bank, that you "
+                    "will never ask for an OTP, PIN or card number, and that they can check "
+                    "by calling the number on the back of their card. Then ask whether you "
+                    "may continue."
+                )
+            else:
+                state.disposition = "customer_suspects_scam"
+                terminal = True
+                instructions.append(
+                    "They still do not trust this call, and that is their right. Do not "
+                    "argue or ask anything more. Say once that they can call the bank on "
+                    "the number on the back of their card to check, thank them, and end."
+                )
         elif Topic.ACCOUNT_MISMATCH in topics:
             handling = "careful_verifier"
             state.mismatch_count += 1
@@ -605,6 +869,144 @@ class PersonaService:
                 "They are frustrated at being asked the same thing repeatedly, and they "
                 "are right. " + close_with_a_callback()
             )
+        elif Topic.RESTRUCTURE_REQUEST in topics and not claiming:
+            # Restructuring, a new EMI date, a moratorium, a foreclosure: none of it can be
+            # decided here, and a call that tries is a call that promises something the
+            # lender never agreed to. Logged for the lender, and the call ends on a callback.
+            handling = "dispute_support"
+            record_claim(state, "restructure_request", said_now)
+            state.collection_paused = True
+            state.disposition = "restructure_request"
+            terminal = True
+            instructions.append(
+                "They asked for a restructuring, a change to their EMI date, a moratorium, a "
+                "lower EMI or a foreclosure. That is outside what this call can do: say so in "
+                "one short sentence, without approving or refusing it, and say the request has "
+                "been noted for the bank. " + close_with_a_callback()
+            )
+        elif (Topic.DISPUTE in topics or state.dispute_asked) and not claiming:
+            # Acknowledged, never argued with. What the dispute is about is taken down - asked
+            # once if they have not said - and an executive calls back to look into it.
+            handling = "dispute_support"
+            nature = dispute_nature(said_now)
+            if not nature and not state.dispute_asked:
+                state.dispute_asked = True
+                hold_money = True
+                instructions.append(
+                    "They are disputing the account. Acknowledge it in a few words and take "
+                    "it seriously. Do not argue, explain or justify the amount or the charges, "
+                    "and do not ask for payment. Ask only, in one short question, what exactly "
+                    "seems wrong - the amount, the charges, or how the loan was sold to them."
+                )
+            else:
+                record_claim(state, "dispute", (nature or "unspecified") + ": " + said_now)
+                state.collection_paused = True
+                state.disposition = "dispute_raised"
+                terminal = True
+                about = {
+                    "amount": "the amount",
+                    "charges": "the charges",
+                    "misselling": "how the loan was sold to them",
+                }.get(nature, "the account")
+                instructions.append(
+                    "They dispute "
+                    + about
+                    + ". Acknowledge it without arguing, explaining or justifying anything, "
+                    "and do not ask for payment. Say it has been noted, and that an executive "
+                    "will call them back at a better time to look into it. Do not name a day or "
+                    "a time, and never say it has been resolved or that anything will be "
+                    "removed or refunded."
+                )
+        elif visiting:
+            # Branch, cash or a field visit: take the date and the mode, log the visit
+            # request, and let the promise policy read the full payment back as a PTP.
+            handling = "payment_resolution"
+            mode = visit_mode(said_now) or state.visit_mode or "branch"
+            state.visit_mode = mode
+            record_claim(state, "visit_request", "mode: " + mode + "; " + said_now)
+            how = {
+                "branch": "at the branch",
+                "cash": "in cash",
+                "field_visit": "by having somebody visit to collect it",
+            }[mode]
+            lead = (
+                "They want to pay "
+                + how
+                + ". Take that as how they will pay: do not offer a payment link or push "
+                "another way, and never say a visit, a collector or an appointment has been "
+                "booked or confirmed - it is noted as a request."
+            )
+            if assessment.proposed_date is None and state.proposed_date is None:
+                hold_money = True
+                instructions.append(
+                    lead + " Ask only what date they will pay " + full_words + ", in one "
+                    "short question. Do not suggest a date yourself."
+                )
+            else:
+                instructions.append(lead + " Then follow the instruction about their date.")
+        elif struggling:
+            # Hardship, three loops. Each opens with empathy; each asks for a date for the
+            # full payment from a different angle; a date at any of them is the promise.
+            # After three with no date, the call asks for a part instead.
+            handling = "hardship_support"
+            hold_money = True
+            reasks = True
+            # A no that tells them something new - "இல்லை sir ... உடம்பு சரியில்லை" - is
+            # more of the hardship, not an answer to the loop's question.
+            if state.hardship_loops and says_no(said_now) and Topic.HARDSHIP not in topics:
+                state.hardship_noes += 1
+            state.hardship_loops += 1
+            loop = state.hardship_loops
+            if state.hardship_noes >= 2:
+                # A recorded call asked for a date for the full balance three turns running
+                # while the customer said "முடியாது" to each. Two plain noes are an answer:
+                # the last loop is skipped, and the question changes to what they can manage.
+                loop = 4
+            empathy = (
+                "They have told you about a hardship - their job, their health or their "
+                "family. Open with real empathy in a few words, without judging, and never "
+                "tell them that not paying is fine. Do not repeat what you said on the last "
+                "turn."
+            )
+            if state.amount_explained and balance is not None:
+                # They have heard the figure. Saying two lakhs and more on every loop is
+                # what turned three questions into one question asked three times.
+                full_words = balance.full_payment_name
+                empathy += (
+                    " They already know the figure: do not say it, or any other rupee "
+                    "amount, again."
+                )
+            if loop == 1:
+                instructions.append(
+                    empathy + " Say nothing about charges, their credit or the balance on "
+                    "this turn. Then ask gently what date paying " + full_words + " feels possible "
+                    "for them."
+                )
+            elif loop == 2:
+                credit = ""
+                if not state.cibil_stated:
+                    state.cibil_stated = True
+                    credit = " and that the overdue is affecting their CIBIL score"
+                instructions.append(
+                    empathy + " Then explain gently, as information and never as a threat, "
+                    "that waiting adds late charges" + credit + ", so paying sooner helps "
+                    "them. Ask what date would work for " + full_words + "."
+                    + ("" if credit else " " + CIBIL_ALREADY_SAID)
+                )
+            elif loop == 3:
+                instructions.append(
+                    empathy + " Then ask whether there is any date up to "
+                    + spoken_date(today + timedelta(days=self._window))
+                    + " that they feel confident about for " + full_words + ". That is the "
+                    "only date you may name, and only as the limit."
+                )
+            else:
+                state.partial_fallback = True
+                instructions.append(
+                    empathy + " They could not name a date for the full payment, so stop "
+                    "asking for it. Ask how much they could manage towards it, and by when - "
+                    "one short question."
+                )
         elif Topic.DELAY_REQUEST in topics:
             state.delay_requests += 1
             if state.callback_asks:
@@ -689,21 +1091,98 @@ class PersonaService:
                 "The customer's meaning is unclear. Ask them to clarify. Do not infer intent, "
                 "payment status, or a commitment."
             )
-        elif (
-            Topic.ALREADY_PAID in topics
-            or Topic.TRANSACTION in topics
-            or Topic.RETURNED_PAYMENT in topics
-        ):
+        elif Topic.TECHNICAL_BOUNCE in topics or Topic.MANDATE_ISSUE in topics:
+            # The debit failed and they are telling you the money was not what was missing.
+            # Whether that is so is not knowable on this call, and arguing it is both rude
+            # and pointless - so it is acknowledged, written down, and the EMI is still asked
+            # for by the promise policy below. Nothing here pauses collection: that is the
+            # whole difference between this and a returned payment.
             handling = "payment_resolution"
-            state.disposition = "payment_verification_required"
+            record_claim(state, "technical_bounce", said_now)
+            acknowledgement = (
+                "They say the balance was there and the debit is what failed. Acknowledge "
+                "that in a few words and take it as read. Do not defend the bank, do not "
+                "explain how the mandate works, and do not suggest the money was not there."
+            )
+            asking = (
+                " Then ask what date they can pay the full EMI. The bounce is not in dispute "
+                "and the EMI is still due, so this is one short question, not a demand."
+            )
+            if Topic.MANDATE_ISSUE in topics:
+                record_claim(state, "mandate_fix", said_now)
+                acknowledgement += (
+                    " They also say the mandate itself was cancelled or changed, so say once "
+                    "that you will have the mandate looked at. Never say it has been fixed, "
+                    "reinstated or re-presented: none of that happens on this call."
+                )
+            instructions.append(acknowledgement + asking)
+        elif state.claim_kind or claim_kind(topics):
+            # A payment claim, taken down one detail a turn. Latched, because the turns that
+            # answer it - "it was the fifth", a reference number - carry no claim words of
+            # their own and would otherwise be read as a fresh negotiation; a live call
+            # would have taken the date they paid on as the date they promise to pay.
+            handling = "payment_resolution"
+            kind = state.claim_kind or claim_kind(topics)
+            state.claim_kind = kind
             if evidence.payment_status is PaymentStatus.VERIFIED:
+                # The record already agrees with them. Nothing to ask and nothing to check.
                 state.collection_paused = True
                 state.disposition = "payment_record_verified"
+            else:
+                state.disposition = (
+                    "field_collection_reconciliation"
+                    if kind == "cash_claim"
+                    else "payment_verification_required"
+                )
+                if kind == "cash_claim":
+                    # Cash the bank never saw, to somebody who may or may not have been sent.
+                    # It is checked as a payment and as a possible fraud at the same time,
+                    # and neither of those is said out loud to the customer.
+                    record_claim(
+                        state,
+                        "suspected_fraud",
+                        "Cash collected outside the bank record; verify the collecting agent.",
+                    )
+                asking = claim_turn(state, kind, said_now)
+                if asking:
+                    instructions.append(asking)
+                else:
+                    # Collection stops here rather than earlier, so the turns that took the
+                    # claim down were not also the turns that withheld the figures.
+                    state.collection_paused = True
+                    terminal = True
+                    instructions.append(_CLAIM_CLOSE[kind])
+        elif Topic.CHARGE_WAIVER in topics:
+            # A charge, not the debt, so nothing here is a settlement and nothing is refused
+            # as one. A live call met "can you waive the bounce charge" with "I cannot
+            # approve a settlement", and the customer heard a write-off being refused to a
+            # question about a fee. The request is written down for somebody who can decide
+            # it, and the turn still ends on the EMI: asking costs them nothing.
+            record_claim(state, "waiver_requested", said_now)
+            instructions.append(
+                "They asked for the bounce charge to be waived. Say once, plainly, that you "
+                "cannot promise a waiver and that the request has been noted for review. Do "
+                "not call it a settlement or refuse it as one, and never say it has been "
+                "approved or rejected. Then carry straight on to the date they can pay the "
+                "full EMI."
+            )
         elif Topic.LOST_PHONE in topics or Topic.HARDSHIP in topics:
             handling = "hardship_support"
         elif Topic.SETTLEMENT in topics:
             handling = "payment_resolution"
             state.disposition = "settlement_review_required"
+        elif Topic.UNAWARE in topics:
+            # Nothing to answer, only something nobody told them. Below hardship on purpose:
+            # "I had no money" is a hardship and must never be read as a customer who merely
+            # needs the bounce explained. Said once, plainly, and then the ordinary ask - a
+            # customer who did not know is the easiest yes on the call, and an explanation
+            # that turns into a lecture is how it gets lost.
+            instructions.append(
+                "They did not know this month's EMI bounced, or say their balance was short. "
+                "Say in one plain sentence that the EMI did not go through. No blame, no "
+                "lecture about the mandate, and do not ask them why. Then ask what date they "
+                "can pay it."
+            )
         elif Topic.CONTRADICTION in topics:
             handling = "careful_verifier"
 
@@ -757,6 +1236,28 @@ class PersonaService:
                 "Never answer their question with a question of your own."
             )
 
+        if (
+            not terminal
+            and not third_party
+            and not state.collection_paused
+            and not state.link_offered
+            and not state.claim_kind
+            and not state.visit_mode
+            and not hold_money
+            and Topic.PAYMENT_METHOD in topics
+        ):
+            # Once a call, and lightly. A link is the one thing that can turn a promise into
+            # money before the call ends, but a second offer after a no is pressure, and a
+            # link that fails must not cost the date they already gave. The gate refuses the
+            # second send; this says the promise stands either way.
+            state.link_offered = True
+            instructions.append(
+                "They asked how to pay. Offer the approved payment link once, lightly, as "
+                "something they are free to decline, and never read a link out loud. If they "
+                "take it, send it and say it is on its way. If they decline, or it does not "
+                "work for them, leave it there - any date they have given still stands, and "
+                "you do not offer the link a second time."
+            )
         offered = assessment.proposed_amount
         offered_line: Optional[str] = None
         # Set by whichever branch below put figures in front of the customer, so the
@@ -768,6 +1269,11 @@ class PersonaService:
             and not state.collection_paused
             and not third_party
             and spoken is None
+            # A figure said inside a payment claim is the amount they say they already paid.
+            # Read as an offer it produces "you have offered fifty thousand rupees, that
+            # leaves..." on the turn that is asking them when they paid it.
+            and not state.claim_kind
+            and not hold_money
         ):
             if offered is not None and offered <= balance.outstanding:
                 offered_line = (
@@ -826,11 +1332,20 @@ class PersonaService:
 
         promise_guidance = None
         asks_before = state.payment_asks
-        if not terminal and not third_party and spoken is None:
+        # A call taking down a payment claim is not negotiating one. Without this the turn
+        # after "I paid on the fifth" reads that date as a promise, because the topics that
+        # made the ladder stand aside were in the claim turn, not in the answer to it.
+        if (
+            not terminal
+            and not third_party
+            and spoken is None
+            and not state.claim_kind
+            and not hold_money
+        ):
             promise_guidance = self._promises.guide(
                 assessment, evidence, state, today, session.language
             )
-        if offered_line is not None and state.full_amount_pushed and not pushed_before:
+        if offered_line is not None and state.full_tries > tries_before:
             # The one push for the full amount replaces saying what the offer would leave.
             instructions.remove(offered_line)
         # The ladder's second ask is built on asking how much they can pay now.
@@ -867,6 +1382,7 @@ class PersonaService:
         elif (
             not terminal
             and not third_party
+            and not hold_money
             and cibil_reminder_due(state, evidence, assessment, topics, said_now, today)
         ):
             reminder = CIBIL_REMINDER.get(session.language) or CIBIL_REMINDER["en-IN"]
